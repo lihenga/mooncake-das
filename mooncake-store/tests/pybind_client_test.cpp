@@ -1012,7 +1012,9 @@ TEST_F(RealClientDfsPrefetchTest, DuplicateDfsTimeoutKeepsTemporaryBuffersAlive)
         EXPECT_EQ(results, std::vector<int64_t>(
                                2, toInt(ErrorCode::DFS_BATCH_GET_TIMEOUT)));
         EXPECT_GE(reads->load(), 1u);
-        const size_t live_objects = chunk_size == 4096 ? 1 : 2;
+        // Ordinary BatchGet deduplicates the source object before fan-out;
+        // session ranges retain one source view per entry in the active chunk.
+        const size_t live_objects = chunk_size == 8192 ? 2 : 1;
         EXPECT_LE(py_client_->client_buffer_allocator_->storageReport()
                       .totalFreeSpace,
                   free_before - live_objects * sources_[0].size());
@@ -1061,6 +1063,7 @@ TEST_F(RealClientDfsPrefetchTest, FailsWithoutArenaAndOrdinaryReadWorks) {
 
 TEST_F(RealClientDfsPrefetchTest, DisabledPrefetchKeepsOrdinaryReadWorking) {
     DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar arena_wait("MC_STORE_DFS_READ_ARENA_WAIT_MS", "0");
     ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
                                 "24576");
     const std::vector<std::string> keys = {"dfs_prefetch_disabled_read"};
@@ -1071,13 +1074,14 @@ TEST_F(RealClientDfsPrefetchTest, DisabledPrefetchKeepsOrdinaryReadWorking) {
     EXPECT_FALSE(py_client_->dfs_prefetch_arena_available());
     EXPECT_EQ(py_client_->dfs_prefetch_arena_status(), "disabled");
     ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::time_point::max());
     EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
               std::vector<int>{NoAvailableHandle()});
 
     ExpectRead(keys[0], 0, 512, /*cache_only=*/false);
 
-    // Keep the ordinary allocator available: an exhausted unified buffer must
-    // reject the read instead of silently borrowing from that allocator.
+    // Ordinary reads can fall back to the client allocator when the unified
+    // arena is full; writes and prefetch still cannot borrow this capacity.
     const auto report = py_client_->file_storage_->UnifiedBufferReport();
     auto occupied = py_client_->file_storage_->AllocatePinnedStagingBuffer(
         report.largestFreeRegion, 1);
@@ -1085,11 +1089,25 @@ TEST_F(RealClientDfsPrefetchTest, DisabledPrefetchKeepsOrdinaryReadWorking) {
     std::string destination(1024, '?');
     ASSERT_EQ(
         py_client_->register_buffer(destination.data(), destination.size()), 0);
+    const auto fallback = py_client_->batch_get_into_multi_buffer_ranges(
+        {keys[0]}, {{destination.data()}}, {{destination.size()}}, {{512}});
+    EXPECT_EQ(fallback, std::vector<int>{static_cast<int>(destination.size())});
+    EXPECT_EQ(destination, sources_[0].substr(512, destination.size()));
+
+    const auto fallback_free =
+        py_client_->client_buffer_allocator_->storageReport().totalFreeSpace;
+    auto occupied_fallback =
+        py_client_->client_buffer_allocator_->allocate(fallback_free);
+    ASSERT_TRUE(occupied_fallback.has_value());
+    ASSERT_EQ(py_client_->client_buffer_allocator_->storageReport().totalFreeSpace,
+              0u);
+    destination.assign(destination.size(), '?');
     const auto exhausted = py_client_->batch_get_into_multi_buffer_ranges(
         {keys[0]}, {{destination.data()}}, {{destination.size()}}, {{512}});
     EXPECT_EQ(exhausted, std::vector<int>{NoAvailableHandle()});
     EXPECT_EQ(destination, std::string(destination.size(), '?'));
     EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+    occupied_fallback.reset();
     occupied.reset();
     ExpectRead(keys[0], 0, 512, /*cache_only=*/false);
 
@@ -1235,11 +1253,11 @@ TEST_F(RealClientDfsPrefetchTest, UsesDedicatedArenaAndFailsPerKeyWhenFull) {
     DfsPrefetchTestEnv dfs_env;
     // 64 KiB buffer, 4 KiB chunks. Read protection is four aligned chunks
     // (4 x 8 KiB = 32 KiB, exactly C/2 so it is not clamped) and write
-    // protection is one (8 KiB), leaving 24 KiB. A 0.125 ratio caps prefetch
-    // at 8 KiB, which holds one staged object but not two.
+    // protection is one (8 KiB), leaving 24 KiB. A 0.0625 ratio caps prefetch
+    // at 4 KiB, which holds one aligned staged object but not two.
     ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
                                 "65536");
-    ScopedEnvVar prefetch_ratio("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "0.125");
+    ScopedEnvVar prefetch_ratio("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "0.0625");
     const std::vector<std::string> keys = {"dfs_prefetch_cached",
                                            "dfs_prefetch_overflow"};
     ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17827", keys));
@@ -1249,7 +1267,7 @@ TEST_F(RealClientDfsPrefetchTest, UsesDedicatedArenaAndFailsPerKeyWhenFull) {
     // ever change, this fails here instead of looking like an arena bug.
     ASSERT_NE(py_client_->file_storage_, nullptr);
     ASSERT_EQ(py_client_->file_storage_->UnifiedPrefetchLimitBytes(),
-              size_t{8192});
+              size_t{4096});
     const std::string endpoint = "198.51.100.88:45305";
     ASSERT_EQ(py_client_->client_->SetServiceEndpoint(endpoint), 0);
     ASSERT_EQ(py_client_->batch_get_session_start(keys),
@@ -1306,17 +1324,17 @@ TEST_F(RealClientDfsPrefetchTest, UsesDedicatedArenaAndFailsPerKeyWhenFull) {
 
 TEST_F(RealClientDfsPrefetchTest, SharedRootRegionIsReleasedAfterLastKey) {
     DfsPrefetchTestEnv dfs_env;
-    // Room for exactly the two objects read by one prefetch call. The budget
-    // is what is left after the read and write protections (four read chunks
-    // and one write chunk by default), so the buffer has to be 48 KiB to leave
-    // 16 KiB of prefetch.
+    // Read protection is clamped to 16 KiB and writes reserve 8 KiB, leaving
+    // exactly 8 KiB for the two aligned objects in one prefetch call.
     ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
-                                "49152");
+                                "32768");
     const std::vector<std::string> keys = {
         "dfs_prefetch_root_a", "dfs_prefetch_root_b", "dfs_prefetch_root_c"};
     ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17828", keys));
     ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
     if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->file_storage_->UnifiedPrefetchLimitBytes(),
+              size_t{8192});
     ASSERT_EQ(py_client_->batch_get_session_start(keys),
               std::vector<int>(keys.size(), 0));
 
@@ -3793,12 +3811,12 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
 
     // --- Get: session range path rejects unsupported replica types ---
     {
-        const std::string key = "unsupported_local_disk_session";
+        const std::string key = "unsupported_nof_session";
         Replica::Descriptor replica;
-        LocalDiskDescriptor local_disk;
-        local_disk.object_size = kObjectSize;
-        local_disk.transport_endpoint = "unused-test-endpoint";
-        replica.descriptor_variant = std::move(local_disk);
+        // LOCAL_DISK reads are supported; NoF is rejected by range sessions.
+        NoFDescriptor nof{};
+        nof.buffer_descriptor.size_ = kObjectSize;
+        replica.descriptor_variant = std::move(nof);
         replica.status = ReplicaStatus::COMPLETE;
         std::vector<Replica::Descriptor> replicas;
         replicas.push_back(std::move(replica));
@@ -3910,12 +3928,16 @@ TEST_F(RealClientTest, TestPutSessionStartRejectsDfsConfig) {
     ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
     ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
     ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+    // This test only checks rejected reservations, not pinned read arenas.
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
 
     char path[] = "/tmp/mooncake_session_dfs_reject_XXXXXX";
     const char* created = mkdtemp(path);
     ASSERT_NE(created, nullptr);
     ssd_path_ = created;
     ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+    ScopedEnvVar allowed_fs("MOONCAKE_DFS_ALLOWED_FS_TYPES",
+                            ReadDfsFilesystemType(ssd_path_).c_str());
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";
