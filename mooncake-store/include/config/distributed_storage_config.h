@@ -58,6 +58,10 @@ struct DistributedStorageConfig {
     // BUCKET mode only: number of background workers for asynchronous bucket
     // deletion. Zero disables background workers and deletes synchronously.
     int bucket_delete_concurrency = 8;
+    // Shared wait budget for one BatchAllocate, not a filesystem I/O timeout.
+    // Tune against healthy pool-wait/create latency; must be positive. Direct
+    // synchronous creation (ready_bucket_target == 0) is not interruptible.
+    int bucket_allocation_timeout_ms = 25000;
     // BUCKET mode only: number of threads for parallel batch reads across
     // buckets. Set to 1 to disable parallelism. Must be in
     // [1, kMaxBatchReadThreads].
