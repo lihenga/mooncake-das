@@ -442,12 +442,15 @@ TEST(ImmutableBucketAllocatorTest,
     ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
     ASSERT_TRUE(pause.WaitUntilBlocked());
 
-    // The first request pays the whole budget and marks the creation stalled.
-    // Use a short deadline of its own so the test does not wait 2s: the marker
-    // is recorded by whatever wait reaches its own deadline first.
-    const auto first_started = std::chrono::steady_clock::now();
-    const auto first = alloc.Allocate("first_probe", kAlignment);
-    const auto first_elapsed = std::chrono::steady_clock::now() - first_started;
+    // The first request pays the whole budget and observes the stalled
+    // creation. Run it asynchronously so a regression to an unbounded wait
+    // cannot hang the test process.
+    auto first_future = std::async(std::launch::async, [&] {
+        return alloc.Allocate("first_probe", kAlignment);
+    });
+    ASSERT_EQ(first_future.wait_for(std::chrono::seconds(3)),
+              std::future_status::ready);
+    const auto first = first_future.get();
     ASSERT_FALSE(first.has_value());
     ASSERT_EQ(first.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
@@ -461,12 +464,11 @@ TEST(ImmutableBucketAllocatorTest,
     ASSERT_FALSE(second.has_value());
     EXPECT_EQ(second.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
     // The stalled path returns without waiting at all, so it must be far below
-    // the budget the first request spent.
-    EXPECT_LT(second_elapsed, first_elapsed);
+    // the configured budget.
     EXPECT_LT(second_elapsed, std::chrono::milliseconds(500));
 
-    // Once the stuck creation finishes (here released), the marker clears and
-    // allocation works again rather than staying latched.
+    // Once the stuck creation finishes (here released), its start time is
+    // removed and allocation works again rather than staying latched.
     ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(alloc));
     auto recovered = alloc.Allocate("after_release", kAlignment);
     ASSERT_TRUE(recovered.has_value());
@@ -474,10 +476,41 @@ TEST(ImmutableBucketAllocatorTest,
 }
 
 TEST(ImmutableBucketAllocatorTest,
-     StallMarkerDoesNotOutliveTheCreationItGaveUpOn) {
-    // A creation that finishes without producing a bucket still clears the
-    // marker: the next request must get a fresh attempt (and here a fresh
-    // budget) rather than inheriting a verdict about an older creation.
+     StalledRefillWakesExistingWaiters) {
+    TempDir tmp("bucket_refill_wakes_waiters");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    config.bucket_allocation_timeout_ms = 50;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
+    ASSERT_TRUE(pause.WaitUntilBlocked());
+
+    auto request = std::async(std::launch::async, [&] {
+        return alloc.Allocate("waiting", kAlignment);
+    });
+    const auto wait_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (ImmutableBucketAllocatorTestPeer::PoolWaitState(alloc).first == 0 &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_GT(ImmutableBucketAllocatorTestPeer::PoolWaitState(alloc).first, 0u);
+    ASSERT_EQ(request.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    const auto result = request.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    pause.Release();
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     StallStateDoesNotOutliveTheCreationItGaveUpOn) {
+    // A creation that finishes and publishes a ready bucket removes its start
+    // time; the next request gets a fresh budget rather than inheriting a
+    // stale stall verdict.
     TempDir tmp("bucket_refill_stall_recovers_on_failure");
     auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
     config.ready_bucket_target = 1;
@@ -491,12 +524,17 @@ TEST(ImmutableBucketAllocatorTest,
     ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
     ASSERT_TRUE(pause.WaitUntilBlocked());
 
-    const auto first = alloc.Allocate("probe", kAlignment);
+    auto first_future = std::async(std::launch::async, [&] {
+        return alloc.Allocate("probe", kAlignment);
+    });
+    ASSERT_EQ(first_future.wait_for(std::chrono::seconds(2)),
+              std::future_status::ready);
+    const auto first = first_future.get();
     ASSERT_FALSE(first.has_value());
     ASSERT_EQ(first.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
-    // Release the stuck attempt; it publishes the ready bucket it was holding,
-    // which is a completion the marker must not survive.
+    // Once the stuck creation finishes (here released), its start time is
+    // removed and allocation works again rather than staying latched.
     pause.Release();
     ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(alloc));
 

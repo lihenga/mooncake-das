@@ -485,6 +485,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     struct BucketCreationReservation {
         int64_t bucket_id = -1;
+        std::chrono::steady_clock::time_point started_at;
     };
 
     // --- helpers, called with mutex_ held only where the name says Locked ---
@@ -516,7 +517,7 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     bool CanReserveBucketCreationLocked() const;
     std::optional<BucketCreationReservation> ReserveBucketCreationLocked();
-    void FinishBucketCreationLocked(bool synchronous);
+    void FinishBucketCreationLocked(int64_t bucket_id, bool synchronous);
     void RollbackBucketPublicationLocked(int64_t bucket_id,
                                          const BucketPtr& bucket);
     size_t EffectiveReadyTargetLocked() const;
@@ -548,11 +549,12 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::chrono::steady_clock::time_point deadline,
         uint64_t allocation_alignment = 0);
 
-    // True while a creation attempt is still in flight and no creation has
-    // finished since a wait last gave up on it. Such a wait already paid the
-    // whole allocation budget and learned nothing new, so repeating it only
-    // burns another budget on the same stuck attempt.
-    bool BucketCreationStalledLocked() const;
+    // True when the oldest in-flight creation has been running longer than the
+    // shared allocation wait budget. The check is derived from live creations,
+    // so an unrelated failure cannot clear a genuinely stalled creation and a
+    // newly started healthy creation is not immediately misclassified.
+    bool BucketCreationStalledLocked(
+        std::chrono::steady_clock::time_point now) const;
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);
@@ -617,6 +619,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::array<std::mutex, kMetadataIoStripeCount> metadata_io_stripes_;
     std::deque<int64_t> ready_bucket_ids_;
     std::deque<EvictedBucket> delete_queue_;
+    std::unordered_map<int64_t, std::chrono::steady_clock::time_point>
+        bucket_creation_started_at_;
     size_t bucket_creations_in_flight_ = 0;
     size_t async_deletes_in_flight_ = 0;
     uint64_t async_delete_bytes_ = 0;
@@ -626,19 +630,6 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     bool stop_bucket_workers_ = false;
     size_t initialization_creations_remaining_ = 0;
     uint64_t bucket_creation_failure_sequence_ = 0;
-    // Bumped by every finished creation attempt, whatever its outcome: a bucket
-    // published, discarded after a state change, or failed. A wait that reaches
-    // its deadline records this value; while it stays unchanged and a creation
-    // is still in flight, nothing that wait could observe has moved, so later
-    // waits fail immediately instead of paying the budget again. Comparing
-    // against this monotonic counter is what makes setting and clearing the
-    // stall safe under concurrency: a creation finishing between a waiter's
-    // timeout and another waiter's check bumps the counter, so the second
-    // waiter never mistakes a fresh attempt for a stalled one.
-    uint64_t bucket_creation_completion_seq_ = 0;
-    // The completion sequence a timed-out wait gave up on. Unset when no wait
-    // has timed out, or when the creation it gave up on has since finished.
-    std::optional<uint64_t> stalled_creation_seq_;
     ErrorCode last_bucket_creation_error_ = ErrorCode::OK;
     std::chrono::steady_clock::time_point bucket_creation_retry_after_{};
     std::chrono::seconds bucket_creation_retry_delay_{1};
