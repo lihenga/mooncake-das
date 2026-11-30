@@ -19,6 +19,7 @@
 
 #include <ylt/struct_pb.hpp>
 
+#include "common/shrink_buckets.h"
 #include "crc32c.h"
 #include "master_metric_manager.h"
 #include "config/distributed_storage_config.h"
@@ -473,8 +474,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         }
         ready_bucket_ids_.clear();
         delete_queue_.clear();
-        buckets_.clear();
         key_index_.clear();
+        buckets_.clear();
         lru_list_.clear();
         lru_index_.clear();
         low_utilization_buckets_.clear();
@@ -1424,12 +1425,14 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
 
-    bucket.entries[key] = entry;
+    auto [entry_it, inserted] = bucket.entries.insert_or_assign(key, entry);
+    (void)inserted;
     total_used_bytes_ += layout->end() - bucket.append_offset;
     bucket.append_offset = layout->end();
     bucket.live_bytes += layout->aligned_size;
     ++bucket.pending_entries;
-    key_index_[key] = bucket.bucket_id;
+    key_index_.insert_or_assign(std::string_view(entry_it->first),
+                                bucket.bucket_id);
 
     // Reservations in the active bucket touch no file at all. A reservation in
     // an already sealed bucket cannot happen (it accepts no allocations), but
@@ -1473,12 +1476,13 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     // rewritten without this entry.
     MarkMetaDirtyLocked(bucket);
 
-    bucket.entries.erase(entry_it);
-
     auto index_it = key_index_.find(key);
     if (index_it != key_index_.end() && index_it->second == bucket.bucket_id) {
         key_index_.erase(index_it);
+        ShrinkBucketsIfSparse(key_index_);
     }
+
+    bucket.entries.erase(entry_it);
 }
 
 ImmutableBucketAllocator::BucketEntry*
@@ -1866,6 +1870,7 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     auto index_it = key_index_.find(key);
     if (index_it != key_index_.end() && index_it->second == bucket->bucket_id) {
         key_index_.erase(index_it);
+        ShrinkBucketsIfSparse(key_index_);
     }
     // The tombstone must survive a restart so the key cannot come back, but the
     // master calls Free() while holding a metadata shard lock, so no I/O may
@@ -2441,6 +2446,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
             key_index_.erase(indexed);
         }
     }
+    ShrinkBucketsIfSparse(key_index_);
     it->second->evicting = true;
     ++evicting_bucket_count_;
     RemoveFromLowUtilizationLocked(pending.bucket_id_);
@@ -2994,7 +3000,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 }
                 continue;
             }
-            key_index_[key] = bucket_id;
+            key_index_.insert_or_assign(std::string_view(key), bucket_id);
 
             auto layout = RebuildBucketEntryLayout(
                 entry.entry_offset, entry.value_size, alignment_);
