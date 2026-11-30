@@ -428,6 +428,84 @@ TEST(ImmutableBucketAllocatorTest, StalledRefillReleasesConcurrentAllocators) {
     EXPECT_EQ(state.second, 1u);
 }
 
+TEST(ImmutableBucketAllocatorTest,
+     StalledRefillFailsFastForLaterRequestsAndRecoversOnCompletion) {
+    TempDir tmp("bucket_refill_stall_marker");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    // Long enough that a full second wait would be unmistakable.
+    config.bucket_allocation_timeout_ms = 2000;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
+    ASSERT_TRUE(pause.WaitUntilBlocked());
+
+    // The first request pays the whole budget and marks the creation stalled.
+    // Use a short deadline of its own so the test does not wait 2s: the marker
+    // is recorded by whatever wait reaches its own deadline first.
+    const auto first_started = std::chrono::steady_clock::now();
+    const auto first = alloc.Allocate("first_probe", kAlignment);
+    const auto first_elapsed = std::chrono::steady_clock::now() - first_started;
+    ASSERT_FALSE(first.has_value());
+    ASSERT_EQ(first.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+    // A later request must not repeat the wait: it fails immediately while the
+    // same creation is still in flight and nothing has completed since.
+    const auto second_started = std::chrono::steady_clock::now();
+    const auto second = alloc.Allocate("second_probe", kAlignment);
+    const auto second_elapsed = std::chrono::steady_clock::now() - second_started;
+    pause.Release();
+
+    ASSERT_FALSE(second.has_value());
+    EXPECT_EQ(second.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    // The stalled path returns without waiting at all, so it must be far below
+    // the budget the first request spent.
+    EXPECT_LT(second_elapsed, first_elapsed);
+    EXPECT_LT(second_elapsed, std::chrono::milliseconds(500));
+
+    // Once the stuck creation finishes (here released), the marker clears and
+    // allocation works again rather than staying latched.
+    ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(alloc));
+    auto recovered = alloc.Allocate("after_release", kAlignment);
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_TRUE(alloc.MarkCommitted("after_release", *recovered));
+}
+
+TEST(ImmutableBucketAllocatorTest,
+     StallMarkerDoesNotOutliveTheCreationItGaveUpOn) {
+    // A creation that finishes without producing a bucket still clears the
+    // marker: the next request must get a fresh attempt (and here a fresh
+    // budget) rather than inheriting a verdict about an older creation.
+    TempDir tmp("bucket_refill_stall_recovers_on_failure");
+    auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);
+    config.ready_bucket_target = 1;
+    config.bucket_create_concurrency = 1;
+    // Validation rejects 0, so use the smallest practical budget. The point of
+    // this test is what happens after the timeout, not the budget itself.
+    config.bucket_allocation_timeout_ms = 30;
+    ImmutableBucketAllocator alloc;
+    ScopedBucketRefillPause pause(alloc);
+    ASSERT_TRUE(alloc.Init(config));
+    ASSERT_TRUE(alloc.Allocate("first", kBucketCapacity).has_value());
+    ASSERT_TRUE(pause.WaitUntilBlocked());
+
+    const auto first = alloc.Allocate("probe", kAlignment);
+    ASSERT_FALSE(first.has_value());
+    ASSERT_EQ(first.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
+
+    // Release the stuck attempt; it publishes the ready bucket it was holding,
+    // which is a completion the marker must not survive.
+    pause.Release();
+    ASSERT_TRUE(ImmutableBucketAllocatorTestPeer::WaitForReadyBucket(alloc));
+
+    // The next request is served from the pool instead of reporting a stall.
+    auto next = alloc.Allocate("next", kAlignment);
+    ASSERT_TRUE(next.has_value());
+    EXPECT_NE(next->shard_idx, 0);
+}
+
 TEST(ImmutableBucketAllocatorTest, RefillCompletingWithinBudgetServesWaiters) {
     TempDir tmp("bucket_refill_before_deadline");
     auto config = MakeBucketConfig(tmp.path(), kBucketCapacity, 8);

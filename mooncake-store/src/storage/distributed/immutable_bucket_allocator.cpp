@@ -487,6 +487,9 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         async_deletes_in_flight_ = 0;
         async_delete_bytes_ = 0;
         async_delete_completion_seq_ = 0;
+        // The replacement allocator's workers have not started yet, so it
+        // carries no in-flight creation and no stall derived from one.
+        stalled_creation_seq_.reset();
         // Keep bucket ids and entry generations monotonic across recovery.
         // An RPC that completed against the old allocator immediately before
         // the master's exclusive recovery barrier may be stamped with the new
@@ -706,7 +709,22 @@ void ImmutableBucketAllocator::FinishBucketCreationLocked(bool synchronous) {
     CHECK_GT(bucket_creations_in_flight_, 0);
     --bucket_creations_in_flight_;
     if (synchronous) synchronous_creation_in_flight_ = false;
+    // Every exit from a creation attempt lands here, so this one counter tells
+    // a waiter whether anything has changed since it last looked. Clearing the
+    // stall here rather than in the waiters is what keeps recovery atomic: the
+    // waiter that set it and this attempt finishing cannot interleave into a
+    // stale leftover.
+    ++bucket_creation_completion_seq_;
+    stalled_creation_seq_.reset();
     bucket_pool_cv_.notify_all();
+}
+
+bool ImmutableBucketAllocator::BucketCreationStalledLocked() const {
+    // Only a creation still in flight can be stalled. Without one there is
+    // nothing to wait for here, and the paths above this answer on their own
+    // (no capacity left, or a recorded failure).
+    return stalled_creation_seq_.has_value() && bucket_creations_in_flight_ > 0 &&
+           *stalled_creation_seq_ == bucket_creation_completion_seq_;
 }
 
 void ImmutableBucketAllocator::RollbackBucketPublicationLocked(
@@ -1179,6 +1197,28 @@ ImmutableBucketAllocator::EnsureActiveBucket(
                          << ", waiting_allocators=" << waiting_allocators_
                          << ", suppressed=" << *suppressed;
         }
+        // Remember what this wait gave up on. A creation still in flight now
+        // blocks every later waiter for the whole budget without being able to
+        // finish, so record the sequence it would have to move to prove
+        // otherwise. Only an in-flight attempt is worth recording; with none,
+        // a creation that starts later is a genuinely new fact.
+        if (bucket_creations_in_flight_ > 0) {
+            stalled_creation_seq_ = bucket_creation_completion_seq_;
+        }
+        return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+    };
+    const auto stalled_fail = [&]() {
+        static DfsLogLimiter stalled_log_limiter;
+        if (auto suppressed = stalled_log_limiter.ShouldLog()) {
+            LOG(WARNING)
+                << "DFS bucket allocation rejected: a previous wait already "
+                   "exhausted the budget on the same in-flight bucket creation"
+                << ", timeout_ms=" << bucket_allocation_timeout_.count()
+                << ", ready_count=" << ready_bucket_ids_.size()
+                << ", in_flight=" << bucket_creations_in_flight_
+                << ", waiting_allocators=" << waiting_allocators_
+                << ", suppressed=" << *suppressed;
+        }
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
     };
     const auto observe_rollover = [&rollover_started] {
@@ -1207,6 +1247,13 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
         if (ready_bucket_target_ == 0) {
             if (synchronous_creation_in_flight_) {
+                // Another caller's synchronous creation is the one in flight.
+                // A previous wait that already gave up on it means this wait
+                // would spend the budget on the same stuck filesystem call.
+                if (BucketCreationStalledLocked()) {
+                    observe_rollover();
+                    return stalled_fail();
+                }
                 const bool ready =
                     bucket_pool_cv_.wait_until(lock, deadline, [this] {
                         return stop_bucket_workers_ ||
@@ -1265,6 +1312,14 @@ ImmutableBucketAllocator::EnsureActiveBucket(
             std::chrono::steady_clock::now() < bucket_creation_retry_after_) {
             observe_rollover();
             return tl::make_unexpected(last_bucket_creation_error_);
+        }
+        // A previous wait already spent the whole budget on this very creation
+        // and it has not finished since. Waiting again cannot yield anything
+        // the last wait did not already rule out, so fail now and let the
+        // caller degrade instead of holding an RPC worker for another budget.
+        if (BucketCreationStalledLocked()) {
+            observe_rollover();
+            return stalled_fail();
         }
         const uint64_t failure_sequence = bucket_creation_failure_sequence_;
         RequestRefillLocked();
