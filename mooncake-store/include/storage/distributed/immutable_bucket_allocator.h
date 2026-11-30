@@ -549,12 +549,14 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
         std::chrono::steady_clock::time_point deadline,
         uint64_t allocation_alignment = 0);
 
-    // True when the oldest in-flight creation has been running longer than the
-    // shared allocation wait budget. The check is derived from live creations,
-    // so an unrelated failure cannot clear a genuinely stalled creation and a
-    // newly started healthy creation is not immediately misclassified.
+    // True when the oldest in-flight creation or cleanup has been running
+    // longer than the shared allocation wait budget.
     bool BucketCreationStalledLocked(
         std::chrono::steady_clock::time_point now) const;
+    std::optional<std::chrono::steady_clock::time_point>
+    BucketCreationStallDeadlineLocked() const;
+    void BeginBucketCleanupLocked(int64_t bucket_id);
+    void FinishBucketCleanupLocked(int64_t bucket_id);
 
     void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
     void RemoveFromLruLocked(int64_t bucket_id);
@@ -621,6 +623,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     std::deque<EvictedBucket> delete_queue_;
     std::unordered_map<int64_t, std::chrono::steady_clock::time_point>
         bucket_creation_started_at_;
+    std::unordered_map<int64_t, std::chrono::steady_clock::time_point>
+        bucket_cleanup_started_at_;
     size_t bucket_creations_in_flight_ = 0;
     size_t async_deletes_in_flight_ = 0;
     uint64_t async_delete_bytes_ = 0;

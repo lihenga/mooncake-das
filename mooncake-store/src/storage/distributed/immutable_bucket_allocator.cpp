@@ -489,6 +489,7 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         // The replacement allocator's workers have not started yet, so it
         // carries no in-flight creation and no stall derived from one.
         bucket_creation_started_at_.clear();
+        bucket_cleanup_started_at_.clear();
         // Keep bucket ids and entry generations monotonic across recovery.
         // An RPC that completed against the old allocator immediately before
         // the master's exclusive recovery barrier may be stamped with the new
@@ -719,11 +720,40 @@ void ImmutableBucketAllocator::FinishBucketCreationLocked(
 
 bool ImmutableBucketAllocator::BucketCreationStalledLocked(
     std::chrono::steady_clock::time_point now) const {
-    for (const auto& [bucket_id, started_at] : bucket_creation_started_at_) {
-        (void)bucket_id;
-        if (now - started_at >= bucket_allocation_timeout_) return true;
-    }
-    return false;
+    const auto stalled = [this, now](
+                             const auto& entries) {
+        for (const auto& [bucket_id, started_at] : entries) {
+            (void)bucket_id;
+            if (now - started_at >= bucket_allocation_timeout_) return true;
+        }
+        return false;
+    };
+    return stalled(bucket_creation_started_at_) ||
+           stalled(bucket_cleanup_started_at_);
+}
+
+std::optional<std::chrono::steady_clock::time_point>
+ImmutableBucketAllocator::BucketCreationStallDeadlineLocked() const {
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    const auto update = [this, &deadline](const auto& entries) {
+        for (const auto& [bucket_id, started_at] : entries) {
+            (void)bucket_id;
+            const auto candidate = started_at + bucket_allocation_timeout_;
+            if (!deadline || candidate < *deadline) deadline = candidate;
+        }
+    };
+    update(bucket_creation_started_at_);
+    update(bucket_cleanup_started_at_);
+    return deadline;
+}
+
+void ImmutableBucketAllocator::BeginBucketCleanupLocked(int64_t bucket_id) {
+    bucket_cleanup_started_at_[bucket_id] = std::chrono::steady_clock::now();
+}
+
+void ImmutableBucketAllocator::FinishBucketCleanupLocked(int64_t bucket_id) {
+    bucket_cleanup_started_at_.erase(bucket_id);
+    bucket_pool_cv_.notify_all();
 }
 
 void ImmutableBucketAllocator::RollbackBucketPublicationLocked(
@@ -953,6 +983,7 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
         const bool initialization_attempt =
             initialization_creations_remaining_ > 0;
         bool initialization_consumed = false;
+        bool cleanup_started = false;
         try {
             reservation = ReserveBucketCreationLocked();
             if (!reservation) continue;
@@ -1019,6 +1050,14 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
                 RecordBucketCreationFailureLocked(preallocated.error());
             }
 
+            const bool needs_cleanup = delete_file;
+            if (needs_cleanup) {
+                BeginBucketCleanupLocked(reserved_bucket_id);
+                cleanup_started = true;
+            }
+            FinishBucketCreationLocked(reserved_bucket_id,
+                                       /*synchronous=*/false);
+            reservation.reset();
             const size_t ready_count = ready_bucket_ids_.size();
             const size_t in_flight = bucket_creations_in_flight_;
             const int64_t max_bucket_count = max_bucket_count_;
@@ -1046,8 +1085,7 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
             if (delete_file) DeleteBucketFiles(reserved_bucket_id);
 
             lock.lock();
-            FinishBucketCreationLocked(reserved_bucket_id,
-                                       /*synchronous=*/false);
+            if (cleanup_started) FinishBucketCleanupLocked(reserved_bucket_id);
             reservation.reset();
         } catch (...) {
             if (!lock.owns_lock()) lock.lock();
@@ -1056,12 +1094,15 @@ void ImmutableBucketAllocator::BucketCreateWorker() {
             }
             if (reservation) {
                 RollbackBucketPublicationLocked(reserved_bucket_id, bucket);
+                BeginBucketCleanupLocked(reserved_bucket_id);
+                cleanup_started = true;
             }
             RecordBucketCreationFailureLocked(ErrorCode::INTERNAL_ERROR);
             bucket_pool_cv_.notify_all();
             lock.unlock();
             if (reservation) DeleteBucketFiles(reserved_bucket_id);
             lock.lock();
+            if (cleanup_started) FinishBucketCleanupLocked(reserved_bucket_id);
             if (reservation) {
                 FinishBucketCreationLocked(reserved_bucket_id,
                                            /*synchronous=*/false);
@@ -1138,12 +1179,14 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
         RollbackBucketPublicationLocked(reservation->bucket_id, bucket);
+        BeginBucketCleanupLocked(reservation->bucket_id);
+        FinishBucketCreationLocked(reservation->bucket_id,
+                                   /*synchronous=*/true);
         UpdateBucketPoolMetricsLocked();
         lock.unlock();
         DeleteBucketFiles(reservation->bucket_id);
         lock.lock();
-        FinishBucketCreationLocked(reservation->bucket_id,
-                                   /*synchronous=*/true);
+        FinishBucketCleanupLocked(reservation->bucket_id);
         LOG(ERROR) << "Unexpected exception while publishing DFS bucket "
                    << reservation->bucket_id;
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
@@ -1153,17 +1196,26 @@ ImmutableBucketAllocator::CreateBucketUnlocked(
     const bool needs_delete =
         !publish && (preallocated || error != ErrorCode::FILE_OPEN_FAIL);
     const bool should_flush = publish;
-    UpdateBucketPoolMetricsLocked();
+    if (publish) {
+        FinishBucketCreationLocked(bucket_id, /*synchronous=*/true);
+        UpdateBucketPoolMetricsLocked();
+    } else {
+        if (needs_delete) BeginBucketCleanupLocked(bucket_id);
+        FinishBucketCreationLocked(bucket_id, /*synchronous=*/true);
+        UpdateBucketPoolMetricsLocked();
+    }
 
     lock.unlock();
     MasterMetricManager::instance().inc_dfs_bucket_create_total(
         publish ? "success" : (preallocated ? "discarded" : "failure"));
     if (needs_delete) DeleteBucketFiles(bucket_id);
+    if (needs_delete) {
+        lock.lock();
+        FinishBucketCleanupLocked(bucket_id);
+        lock.unlock();
+    }
     if (should_flush) FlushDirtyMetadata();
     lock.lock();
-    FinishBucketCreationLocked(bucket_id, /*synchronous=*/true);
-    UpdateBucketPoolMetricsLocked();
-
     if (!publish) {
         if (!preallocated) {
             static DfsLogLimiter log_limiter;
@@ -1259,8 +1311,14 @@ ImmutableBucketAllocator::EnsureActiveBucket(
                     observe_rollover();
                     return stalled_fail();
                 }
+                const auto stall_deadline =
+                    BucketCreationStallDeadlineLocked();
+                const auto wait_deadline =
+                    stall_deadline && *stall_deadline < deadline
+                        ? *stall_deadline
+                        : deadline;
                 const bool ready = bucket_pool_cv_.wait_until(
-                    lock, deadline, [this] {
+                    lock, wait_deadline, [this] {
                         const auto now = std::chrono::steady_clock::now();
                         return stop_bucket_workers_ ||
                                BucketCreationStalledLocked(now) ||
@@ -1268,6 +1326,7 @@ ImmutableBucketAllocator::EnsureActiveBucket(
                     });
                 if (!ready) {
                     observe_rollover();
+                    if (stalled_now()) return stalled_fail();
                     return timed_out();
                 }
                 continue;
@@ -1330,8 +1389,12 @@ ImmutableBucketAllocator::EnsureActiveBucket(
         RequestRefillLocked();
         ++waiting_allocators_;
         const auto wait_started = std::chrono::steady_clock::now();
+        const auto stall_deadline = BucketCreationStallDeadlineLocked();
+        const auto wait_deadline =
+            stall_deadline && *stall_deadline < deadline ? *stall_deadline
+                                                         : deadline;
         const bool ready = bucket_pool_cv_.wait_until(
-            lock, deadline,
+            lock, wait_deadline,
             [this, required, allocation_alignment, failure_sequence] {
                 return stop_bucket_workers_ ||
                        ActiveBucketHasSpaceLocked(required, nullptr,
@@ -1354,11 +1417,16 @@ ImmutableBucketAllocator::EnsureActiveBucket(
 
         if (!ready) {
             observe_rollover();
+            if (stalled_now()) return stalled_fail();
             return timed_out();
         }
         if (stop_bucket_workers_) {
             observe_rollover();
             return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        if (stalled_now()) {
+            observe_rollover();
+            return stalled_fail();
         }
         if (ready_bucket_ids_.empty() &&
             !ActiveBucketHasSpaceLocked(required, nullptr, allocation_alignment) &&
