@@ -3593,11 +3593,17 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
 
     // Report the range this batch's DFS write covers, aggregated over the whole
     // batch instead of printed per key: the lowest offset it starts at and the
-    // highest offset it reaches. Two ends are reported because they differ: the
-    // real end stops at the last payload byte, the aligned end also covers the
-    // zero padding the bucket entry reserves. A batch that stays in one bucket
-    // yields one line; a batch allocated across a bucket boundary yields one
-    // line per bucket.
+    // highest offset it reaches. A batch that stays in one bucket yields one
+    // line; a batch allocated across a bucket boundary yields one line per
+    // bucket.
+    //
+    // Three sizes are reported because they answer different questions:
+    // payload_bytes sums every entry's object_size, so it is the real data the
+    // batch carries; aligned_bytes is the span from the lowest offset to the
+    // highest aligned end; and the difference between the two is exactly the
+    // padding every entry contributed, not just the last one. real_end_offset
+    // stops at the last payload byte, which is a coordinate, not the payload
+    // sum: it contains the intra-batch padding of every entry before the last.
     //
     // This is the put-start view of the allocation. Keys that are skipped or
     // fail afterwards never reach the backend, so this is what the batch was
@@ -3607,6 +3613,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
         uint64_t begin_offset = std::numeric_limits<uint64_t>::max();
         uint64_t real_end_offset = 0;
         uint64_t aligned_end_offset = 0;
+        uint64_t payload_bytes = 0;
         size_t entries = 0;
     };
     std::vector<BucketRange> ranges;
@@ -3628,7 +3635,7 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             if (range == ranges.end()) {
                 ranges.push_back({dfs_descriptor.shard_idx,
                                   dfs_descriptor.offset, real_end, aligned_end,
-                                  1});
+                                  dfs_descriptor.object_size, 1});
                 continue;
             }
             range->begin_offset =
@@ -3636,18 +3643,22 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
             range->real_end_offset = std::max(range->real_end_offset, real_end);
             range->aligned_end_offset =
                 std::max(range->aligned_end_offset, aligned_end);
+            range->payload_bytes += dfs_descriptor.object_size;
             ++range->entries;
         }
     }
     for (const auto& range : ranges) {
+        const uint64_t aligned_bytes =
+            range.aligned_end_offset - range.begin_offset;
         LOG(INFO) << "action=dfs_batch_put_range bucket_id=" << range.bucket_id
                   << ", begin_offset=" << range.begin_offset
                   << ", real_end_offset=" << range.real_end_offset
                   << ", aligned_end_offset=" << range.aligned_end_offset
+                  << ", payload_bytes=" << range.payload_bytes
                   << ", real_bytes="
                   << range.real_end_offset - range.begin_offset
-                  << ", aligned_bytes="
-                  << range.aligned_end_offset - range.begin_offset
+                  << ", aligned_bytes=" << aligned_bytes
+                  << ", padding_bytes=" << aligned_bytes - range.payload_bytes
                   << ", dfs_entries=" << range.entries
                   << ", batch_ops=" << active_indices.size();
     }
