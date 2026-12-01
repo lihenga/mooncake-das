@@ -3590,6 +3590,67 @@ void Client::StartBatchPut(std::vector<PutOperation>& ops,
                                 "Master failed to start put operation");
         }
     }
+
+    // Report the range this batch's DFS write covers, aggregated over the whole
+    // batch instead of printed per key: the lowest offset it starts at and the
+    // highest offset it reaches. Two ends are reported because they differ: the
+    // real end stops at the last payload byte, the aligned end also covers the
+    // zero padding the bucket entry reserves. A batch that stays in one bucket
+    // yields one line; a batch allocated across a bucket boundary yields one
+    // line per bucket.
+    //
+    // This is the put-start view of the allocation. Keys that are skipped or
+    // fail afterwards never reach the backend, so this is what the batch was
+    // allotted, not the bytes that ended up on disk.
+    struct BucketRange {
+        int64_t bucket_id = 0;
+        uint64_t begin_offset = std::numeric_limits<uint64_t>::max();
+        uint64_t real_end_offset = 0;
+        uint64_t aligned_end_offset = 0;
+        size_t entries = 0;
+    };
+    std::vector<BucketRange> ranges;
+    for (size_t index : active_indices) {
+        for (const auto& replica : ops[index].replicas) {
+            if (!replica.is_dfs_replica()) {
+                continue;
+            }
+            const auto& dfs_descriptor = replica.get_dfs_descriptor();
+            const uint64_t real_end =
+                dfs_descriptor.offset + dfs_descriptor.object_size;
+            const uint64_t aligned_end =
+                dfs_descriptor.offset + dfs_descriptor.aligned_size;
+            auto range = std::find_if(ranges.begin(), ranges.end(),
+                                      [&](const BucketRange& candidate) {
+                                          return candidate.bucket_id ==
+                                                 dfs_descriptor.shard_idx;
+                                      });
+            if (range == ranges.end()) {
+                ranges.push_back({dfs_descriptor.shard_idx,
+                                  dfs_descriptor.offset, real_end, aligned_end,
+                                  1});
+                continue;
+            }
+            range->begin_offset =
+                std::min(range->begin_offset, dfs_descriptor.offset);
+            range->real_end_offset = std::max(range->real_end_offset, real_end);
+            range->aligned_end_offset =
+                std::max(range->aligned_end_offset, aligned_end);
+            ++range->entries;
+        }
+    }
+    for (const auto& range : ranges) {
+        LOG(INFO) << "action=dfs_batch_put_range bucket_id=" << range.bucket_id
+                  << ", begin_offset=" << range.begin_offset
+                  << ", real_end_offset=" << range.real_end_offset
+                  << ", aligned_end_offset=" << range.aligned_end_offset
+                  << ", real_bytes="
+                  << range.real_end_offset - range.begin_offset
+                  << ", aligned_bytes="
+                  << range.aligned_end_offset - range.begin_offset
+                  << ", dfs_entries=" << range.entries
+                  << ", batch_ops=" << active_indices.size();
+    }
 }
 
 void Client::StartBatchUpsert(std::vector<PutOperation>& ops,
