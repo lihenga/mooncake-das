@@ -54,6 +54,7 @@ void WriteTestDfsReadProbe(const std::string& root) {
 
 // Exact pre-epoch struct_pack layouts, including the nested replica variant.
 struct LegacyDfsDescriptor {
+    std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
@@ -79,6 +80,7 @@ struct LegacyMetadataPayload {
 // and residency_affinity_id is v4, exactly as MetadataPayload has them today,
 // but the nested DFS descriptor predates allocation_generation.
 struct ChecksumDfsDescriptor {
+    std::string file_path;
     uint64_t offset = 0;
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
@@ -121,8 +123,8 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     ChecksumReplicaDescriptor old_replica;
     old_replica.id = 3;
     old_replica.status = ReplicaStatus::COMPLETE;
-    old_replica.descriptor_variant =
-        ChecksumDfsDescriptor{4096, 4096, 4096, 1, {}};
+    old_replica.descriptor_variant = ChecksumDfsDescriptor{
+        "/dfs/bucket_1.data", 4096, 4096, 4096, 1, {}};
     old.replicas.push_back(old_replica);
 
     auto current = struct_pack::deserialize<MetadataPayload>(
@@ -153,7 +155,7 @@ TEST(DfsEpochSerializationTest, ChecksumAndAffinitySurviveBidirectionalReads) {
     const auto& dfs = std::get<ChecksumDfsDescriptor>(
         restored->replicas[0].descriptor_variant);
     EXPECT_EQ(dfs.offset, 4096u);
-    EXPECT_EQ(dfs.shard_idx, 1);
+    EXPECT_EQ(dfs.file_path, "/dfs/bucket_1.data");
 
     // And the current layout must round-trip the new field on its own.
     auto roundtrip = struct_pack::deserialize<MetadataPayload>(
@@ -178,7 +180,7 @@ TEST(DfsEpochSerializationTest, OldAndNewOplogPayloadsRemainReadable) {
         replica.status = ReplicaStatus::COMPLETE;
         if (dfs) {
             replica.descriptor_variant =
-                LegacyDfsDescriptor{8192, 4096, 4096, 0};
+                LegacyDfsDescriptor{"/dfs/bucket_0.data", 8192, 4096, 4096, 0};
         } else {
             replica.descriptor_variant = MemoryDescriptor{};
         }
@@ -1361,7 +1363,7 @@ TEST(DistributedStorageBackendRootTest,
     ASSERT_FALSE(write_probe.has_value());
     EXPECT_EQ(write_probe.error(), ErrorCode::DFS_SERVICE_UNAVAILABLE);
 
-    DistributedFSDescriptor descriptor{0, 4, kAlignment, 0};
+    DistributedFSDescriptor descriptor{{}, 0, 4, kAlignment, 0};
     std::string value = "data";
     auto write_results = backend.BatchWrite(
         {{"marker_gate", descriptor, {{value.data(), value.size()}}}});

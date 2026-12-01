@@ -199,6 +199,8 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
     uint64_t GetFileCount() const override;
 
+    std::string ResolveFilePath(int shard_idx) const override;
+
     /**
      * @brief Dynamically change the maximum number of buckets at runtime.
      *
