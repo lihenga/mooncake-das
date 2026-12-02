@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "hf3fs/hf3fs.h"
+#include "storage/distributed/dfs_root_identity.h"
 #include "storage/distributed/shard_allocator.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "storage/distributed/hf3fs_adapter.h"
@@ -28,6 +30,16 @@ namespace mooncake::test {
 namespace {
 
 constexpr const char* kDefaultRoot = "/mnt/3fs/mooncake_test";
+const std::string kTestDfsRootIdentity =
+    SerializeDfsRootIdentity("dfs_hf3fs_test", UUID{1, 2});
+
+bool WriteTestDfsRootIdentity(const std::string& root) {
+    std::ofstream marker(root + "/" + kDfsRootIdentityFileName,
+                         std::ios::binary | std::ios::trunc);
+    marker.write(kTestDfsRootIdentity.data(),
+                 static_cast<std::streamsize>(kTestDfsRootIdentity.size()));
+    return marker.good();
+}
 
 bool IsHf3fsPath(const std::string& path) {
     char mount_point[PATH_MAX] = {};
@@ -76,6 +88,7 @@ class Hf3fsTestDir {
         }
 
         std::filesystem::create_directories(path_);
+        ASSERT_TRUE(WriteTestDfsRootIdentity(path_str_));
         if (!IsHf3fsPath(path_str_)) {
             GTEST_SKIP() << "test directory is not on an hf3fs mount: "
                          << path_str_;
@@ -172,6 +185,7 @@ TEST_F(Hf3fsAdapterTest, WriteAtReadAtThroughUsrbio) {
 }
 
 TEST_F(Hf3fsAdapterTest, DistributedBackendBatchWriteAndRead) {
+    ASSERT_TRUE(WriteTestDfsRootIdentity(test_dir_->path()));
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;
     file_config.storage_filepath = test_dir_->path();
@@ -189,7 +203,8 @@ TEST_F(Hf3fsAdapterTest, DistributedBackendBatchWriteAndRead) {
     ASSERT_TRUE(allocator.Init(distributed_config).has_value());
 
     DistributedStorageBackend backend(file_config, distributed_config,
-                                      std::make_unique<Hf3fsAdapter>());
+                                      std::make_unique<Hf3fsAdapter>(),
+                                      kTestDfsRootIdentity);
     ASSERT_TRUE(backend.Init().has_value());
 
     constexpr size_t kObjects = 4;
@@ -225,16 +240,16 @@ TEST_F(Hf3fsAdapterTest, DistributedBackendBatchWriteAndRead) {
     EXPECT_EQ(outputs, values);
 }
 
-TEST_F(Hf3fsAdapterTest, BucketBatchSharesHandlesAcrossBoundedSubmissions) {
+TEST_F(Hf3fsAdapterTest, BucketCachesHandlesAcrossBatches) {
     constexpr size_t kMaxOpen =
-        DistributedStorageBackend::kMaxOpenBucketsPerBatch;
+        64;
     constexpr size_t kBuckets = kMaxOpen + 1;
     constexpr size_t kObjects = 2 * kBuckets;
     constexpr size_t kObjectSize = 4096;
     DistributedStorageConfig config;
     config.fsdir = test_dir_->path();
     config.fs_adapter_type = "hf3fs";
-    config.allocator_type = "bucket";
+    config.allocator_type = DfsAllocatorType::BUCKET;
     config.alignment = 4096;
     config.bucket_capacity = 2 * kObjectSize;
     config.max_bucket_count = kBuckets;
@@ -244,7 +259,7 @@ TEST_F(Hf3fsAdapterTest, BucketBatchSharesHandlesAcrossBoundedSubmissions) {
     auto adapter = std::make_unique<RecordingHf3fsAdapter>();
     auto* recorded = adapter.get();
     FileStorageConfig file_config;
-    DistributedStorageBackend backend(file_config, config, std::move(adapter));
+    DistributedStorageBackend backend(file_config, config, std::move(adapter), kTestDfsRootIdentity);
     ASSERT_TRUE(backend.Init());
 
     std::vector<std::string> values;
@@ -263,9 +278,9 @@ TEST_F(Hf3fsAdapterTest, BucketBatchSharesHandlesAcrossBoundedSubmissions) {
     auto write_results = backend.BatchWrite(writes);
     ASSERT_EQ(write_results.size(), kObjects);
     for (size_t i = 0; i < kObjects; ++i) ASSERT_TRUE(write_results[i]) << i;
-    EXPECT_EQ(recorded->write_batches, (std::vector<size_t>{2 * kMaxOpen, 2}));
-    EXPECT_EQ(recorded->peak_open, static_cast<int>(kMaxOpen));
-    EXPECT_EQ(recorded->open_now, 0);
+    EXPECT_TRUE(recorded->write_batches.empty());
+    EXPECT_EQ(recorded->peak_open, static_cast<int>(kMaxOpen + 1));
+    EXPECT_EQ(recorded->open_now, static_cast<int>(kMaxOpen + 1));
 
     std::vector<std::string> outputs(kObjects, std::string(kObjectSize, '\0'));
     std::vector<DfsReadRequest> reads;
@@ -278,9 +293,9 @@ TEST_F(Hf3fsAdapterTest, BucketBatchSharesHandlesAcrossBoundedSubmissions) {
     ASSERT_EQ(read_results.size(), kObjects);
     for (size_t i = 0; i < kObjects; ++i) ASSERT_TRUE(read_results[i]) << i;
     EXPECT_EQ(outputs, values);
-    EXPECT_EQ(recorded->read_batches, (std::vector<size_t>{2 * kMaxOpen, 2}));
-    EXPECT_EQ(recorded->peak_open, static_cast<int>(kMaxOpen));
-    EXPECT_EQ(recorded->open_now, 0);
+    EXPECT_TRUE(recorded->read_batches.empty());
+    EXPECT_EQ(recorded->peak_open, static_cast<int>(kMaxOpen + 1));
+    EXPECT_EQ(recorded->open_now, static_cast<int>(kMaxOpen + 1));
 }
 
 TEST_F(Hf3fsAdapterTest, ShardAllocatorPacksMegabytePayloads) {
@@ -303,6 +318,7 @@ TEST_F(Hf3fsAdapterTest, ShardAllocatorPacksMegabytePayloads) {
         SCOPED_TRACE("size=" + std::to_string(c.size));
         const auto dir = test_dir_->file("case_" + std::to_string(case_idx));
         std::filesystem::create_directories(dir);
+        ASSERT_TRUE(WriteTestDfsRootIdentity(dir));
 
         DistributedStorageConfig config;
         config.fsdir = dir;
@@ -318,7 +334,7 @@ TEST_F(Hf3fsAdapterTest, ShardAllocatorPacksMegabytePayloads) {
         file_config.storage_backend_type = StorageBackendType::kDistributed;
         file_config.storage_filepath = dir;
         DistributedStorageBackend backend(file_config, config,
-                                          std::make_unique<Hf3fsAdapter>());
+                                          std::make_unique<Hf3fsAdapter>(), kTestDfsRootIdentity);
         ASSERT_TRUE(backend.Init());
 
         std::vector<std::string> values;
@@ -388,7 +404,7 @@ TEST_F(Hf3fsAdapterTest, ConcurrentBatchesUseTheSameShard) {
     }
     FileStorageConfig file_config;
     DistributedStorageBackend backend(file_config, config,
-                                      std::make_unique<Hf3fsAdapter>());
+                                      std::make_unique<Hf3fsAdapter>(), kTestDfsRootIdentity);
     ASSERT_TRUE(backend.Init());
 
     std::barrier start(static_cast<std::ptrdiff_t>(kWorkers));

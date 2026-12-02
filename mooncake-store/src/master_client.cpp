@@ -4,6 +4,7 @@
 #include <async_simple/coro/Lazy.h>
 #include <async_simple/coro/SyncAwait.h>
 
+#include <algorithm>
 #include <csignal>
 #include <string>
 #include <vector>
@@ -35,6 +36,11 @@ struct RpcNameTraits<&WrappedMasterService::ProbeKey> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::BatchExistKey> {
     static constexpr const char* value = "BatchExistKey";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchExistKeyByReplicaType> {
+    static constexpr const char* value = "BatchExistKeyByReplicaType";
 };
 
 template <>
@@ -110,6 +116,26 @@ struct RpcNameTraits<&WrappedMasterService::PutRevoke> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::BatchPutRevoke> {
     static constexpr const char* value = "BatchPutRevoke";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PutEndV2> {
+    static constexpr const char* value = "PutEndV2";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::PutRevokeV2> {
+    static constexpr const char* value = "PutRevokeV2";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchPutEndV2> {
+    static constexpr const char* value = "BatchPutEndV2";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::BatchPutRevokeV2> {
+    static constexpr const char* value = "BatchPutRevokeV2";
 };
 
 template <>
@@ -210,6 +236,11 @@ struct RpcNameTraits<&WrappedMasterService::GetNoFSegmentsByName> {
 template <>
 struct RpcNameTraits<&WrappedMasterService::Ping> {
     static constexpr const char* value = "Ping";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::ReportServiceMetrics> {
+    static constexpr const char* value = "ReportServiceMetrics";
 };
 
 template <>
@@ -365,6 +396,16 @@ struct RpcNameTraits<&WrappedMasterService::BatchEvictDiskReplica> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::BatchInvalidateDfsBuckets> {
+    static constexpr const char* value = "BatchInvalidateDfsBuckets";
+};
+
+template <>
+struct RpcNameTraits<&WrappedMasterService::GetDfsBucketSnapshot> {
+    static constexpr const char* value = "GetDfsBucketSnapshot";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::PollRemoveAll> {
     static constexpr const char* value = "PollRemoveAll";
 };
@@ -446,7 +487,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_pool(
 template <auto ServiceMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc(Args&&... args) {
     return invoke_rpc_with_pool<ServiceMethod, ReturnType>(
-        client_accessor_, std::forward<Args>(args)...);
+        *client_accessor_, std::forward<Args>(args)...);
 }
 
 template <auto ServiceMethod, typename ResultType, typename... Args>
@@ -457,7 +498,7 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
         return std::vector<tl::expected<ResultType, ErrorCode>>(
             input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
     }
-    auto pool = client_accessor_.GetClientPool();
+    auto pool = client_accessor_->GetClientPool();
 
     // Increment RPC counter
     if (metrics_) {
@@ -506,11 +547,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
 }
 
 MasterClient::~MasterClient() {
-    // Never release the pool under a suspended request coroutine (#3909).
-    // 30s is generous: every request carries its own RPC timeout.
     if (!rpc_drain_.drain_for(std::chrono::seconds(30))) {
-        LOG(ERROR) << "MasterClient teardown: RPCs still in flight after "
-                      "30s drain; releasing the pool regardless";
+        LOG(ERROR) << "MasterClient teardown: RPCs still in flight after 30s";
     }
 }
 
@@ -573,7 +611,7 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     if (use_ha_control_pool) {
         ha_probe_client_accessor_.GetOrCreateClientPool(master_addr);
     } else {
-        client_accessor_.GetOrCreateClientPool(master_addr);
+        client_accessor_->GetOrCreateClientPool(master_addr);
     }
     // The client pool does not have native connection check method, so we need
     // to use custom ServiceReady API.
@@ -582,7 +620,7 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
             ? invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
                                    std::string>(ha_probe_client_accessor_)
             : invoke_rpc_with_pool<&WrappedMasterService::ServiceReady,
-                                   std::string>(client_accessor_);
+                                   std::string>(*client_accessor_);
     if (!result.has_value()) {
         timer.LogResponse("error_code=", result.error());
         return result.error();
@@ -599,7 +637,7 @@ ErrorCode MasterClient::Connect(const std::string& master_addr) {
     if (use_ha_control_pool) {
         // Only move foreground traffic after the fast control-plane probe has
         // established that the new leader is ready and version-compatible.
-        client_accessor_.GetOrCreateClientPool(master_addr);
+        client_accessor_->GetOrCreateClientPool(master_addr);
         ha_control_client_accessor_.GetOrCreateClientPool(master_addr);
     }
     client_addr_param_ = master_addr;
@@ -625,6 +663,20 @@ std::vector<tl::expected<bool, ErrorCode>> MasterClient::BatchExistKey(
 
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchExistKey, bool>(
         object_keys.size(), object_keys, tenant_id_.value());
+    timer.LogResponse("result=", result.size(), " keys");
+    return result;
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+MasterClient::BatchExistKeyByReplicaType(
+    const std::vector<std::string>& object_keys, ReplicaType replica_type) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchExistKeyByReplicaType");
+    timer.LogRequest("keys_count=", object_keys.size(),
+                     ", replica_type=", static_cast<int>(replica_type));
+
+    auto result = invoke_batch_rpc<
+        &WrappedMasterService::BatchExistKeyByReplicaType, bool>(
+        object_keys.size(), object_keys, tenant_id_.value(), replica_type);
     timer.LogResponse("result=", result.size(), " keys");
     return result;
 }
@@ -823,46 +875,154 @@ MasterClient::BatchPutStart(
 }
 
 tl::expected<void, ErrorCode> MasterClient::PutEnd(
-    const ObjectMeta& object_meta, ReplicaType replica_type) {
+    const ObjectMeta& object_meta, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::PutEnd");
     timer.LogRequest("key=", object_meta.key);
 
     auto result = invoke_rpc<&WrappedMasterService::PutEnd, void>(
-        client_id_, object_meta, replica_type, tenant_id_.value());
+        client_id_, object_meta, replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEnd(
-    const std::vector<ObjectMeta>& object_metas, ReplicaType replica_type) {
+    const std::vector<ObjectMeta>& object_metas, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::BatchPutEnd");
     timer.LogRequest("keys_count=", object_metas.size());
 
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutEnd, void>(
         object_metas.size(), client_id_, object_metas, replica_type,
-        tenant_id_.value());
+        tenant_id_.value(), dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
 
-tl::expected<void, ErrorCode> MasterClient::PutRevoke(
-    const std::string& key, ReplicaType replica_type) {
+tl::expected<void, ErrorCode> MasterClient::PutRevoke(const std::string& key,
+                                                      ReplicaType replica_type,
+                                                      const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::PutRevoke");
     timer.LogRequest("key=", key);
 
     auto result = invoke_rpc<&WrappedMasterService::PutRevoke, void>(
-        client_id_, key, replica_type, tenant_id_.value());
+        client_id_, key, replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevoke(
-    const std::vector<std::string>& keys, ReplicaType replica_type) {
+    const std::vector<std::string>& keys, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::BatchPutRevoke");
     timer.LogRequest("keys_count=", keys.size());
 
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutRevoke, void>(
-        keys.size(), client_id_, keys, replica_type, tenant_id_.value());
+        keys.size(), client_id_, keys, replica_type, tenant_id_.value(),
+        dfs_epoch);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+// === generation-fenced completion (V2) ===
+//
+// The generation decides which protocol a completion uses, and it is the only
+// thing that decides. A master stamps a generation only with the bucket
+// allocator that also registers these RPCs, so a non-zero value proves the V2
+// form is understood; a zero value means the allocation came from a master (or
+// an allocator) that predates generation fencing and keeps the classic form.
+// Nothing about the master's current DFS state is cached on the client: DFS can
+// be disabled when the connection is made and enabled later, and that must not
+// change how an already-established connection finalizes its writes.
+
+tl::expected<void, ErrorCode> MasterClient::PutEndV2(
+    const ObjectMetaV2& object_meta, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
+    if (object_meta.dfs_generation == 0) {
+        return PutEnd(ObjectMeta{object_meta.key, object_meta.object_checksum},
+                      replica_type, dfs_epoch);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::PutEndV2");
+    timer.LogRequest("key=", object_meta.key,
+                     ", dfs_generation=", object_meta.dfs_generation);
+
+    auto result = invoke_rpc<&WrappedMasterService::PutEndV2, void>(
+        client_id_, object_meta, replica_type, tenant_id_.value(), dfs_epoch);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::PutRevokeV2(
+    const RevokeObjectMetaV2& object_meta, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
+    if (object_meta.dfs_generation == 0) {
+        return PutRevoke(object_meta.key, replica_type, dfs_epoch);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::PutRevokeV2");
+    timer.LogRequest("key=", object_meta.key,
+                     ", dfs_generation=", object_meta.dfs_generation);
+
+    auto result = invoke_rpc<&WrappedMasterService::PutRevokeV2, void>(
+        client_id_, object_meta, replica_type, tenant_id_.value(), dfs_epoch);
+    timer.LogResponseExpected(result);
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutEndV2(
+    const std::vector<ObjectMetaV2>& object_metas, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
+    // One fenced item forces the whole batch onto the V2 form: a classic RPC
+    // cannot carry that item's generation, and dropping it would silently
+    // reopen the stale-completion window this protocol exists to close.
+    // Items without a generation travel along with dfs_generation == 0 and the
+    // master falls back to its field-only comparison for them.
+    const bool has_generation =
+        std::any_of(object_metas.begin(), object_metas.end(),
+                    [](const ObjectMetaV2& object_meta) {
+                        return object_meta.dfs_generation != 0;
+                    });
+    if (!has_generation) {
+        std::vector<ObjectMeta> classic;
+        classic.reserve(object_metas.size());
+        for (const auto& object_meta : object_metas) {
+            classic.emplace_back(
+                ObjectMeta{object_meta.key, object_meta.object_checksum});
+        }
+        return BatchPutEnd(classic, replica_type, dfs_epoch);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchPutEndV2");
+    timer.LogRequest("keys_count=", object_metas.size());
+
+    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutEndV2, void>(
+        object_metas.size(), client_id_, object_metas, replica_type,
+        tenant_id_.value(), dfs_epoch);
+    timer.LogResponse("result=", result.size(), " operations");
+    return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchPutRevokeV2(
+    const std::vector<RevokeObjectMetaV2>& object_metas,
+    ReplicaType replica_type, const UUID& dfs_epoch) {
+    const bool has_generation =
+        std::any_of(object_metas.begin(), object_metas.end(),
+                    [](const RevokeObjectMetaV2& object_meta) {
+                        return object_meta.dfs_generation != 0;
+                    });
+    if (!has_generation) {
+        std::vector<std::string> keys;
+        keys.reserve(object_metas.size());
+        for (const auto& object_meta : object_metas) {
+            keys.push_back(object_meta.key);
+        }
+        return BatchPutRevoke(keys, replica_type, dfs_epoch);
+    }
+    ScopedVLogTimer timer(1, "MasterClient::BatchPutRevokeV2");
+    timer.LogRequest("keys_count=", object_metas.size());
+
+    auto result = invoke_batch_rpc<&WrappedMasterService::BatchPutRevokeV2,
+                                   void>(
+        object_metas.size(), client_id_, object_metas, replica_type,
+        tenant_id_.value(), dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -913,46 +1073,48 @@ MasterClient::BatchUpsertStart(
 }
 
 tl::expected<void, ErrorCode> MasterClient::UpsertEnd(
-    const ObjectMeta& object_meta, ReplicaType replica_type) {
+    const ObjectMeta& object_meta, ReplicaType replica_type,
+    const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::UpsertEnd");
     timer.LogRequest("key=", object_meta.key);
 
     auto result = invoke_rpc<&WrappedMasterService::UpsertEnd, void>(
-        client_id_, object_meta, replica_type, tenant_id_.value());
+        client_id_, object_meta, replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertEnd(
-    const std::vector<ObjectMeta>& object_metas) {
+    const std::vector<ObjectMeta>& object_metas, const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertEnd");
     timer.LogRequest("keys_count=", object_metas.size());
 
     auto result = invoke_batch_rpc<&WrappedMasterService::BatchUpsertEnd, void>(
-        object_metas.size(), client_id_, object_metas, tenant_id_.value());
+        object_metas.size(), client_id_, object_metas, tenant_id_.value(),
+        dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
 
 tl::expected<void, ErrorCode> MasterClient::UpsertRevoke(
-    const std::string& key, ReplicaType replica_type) {
+    const std::string& key, ReplicaType replica_type, const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::UpsertRevoke");
     timer.LogRequest("key=", key);
 
     auto result = invoke_rpc<&WrappedMasterService::UpsertRevoke, void>(
-        client_id_, key, replica_type, tenant_id_.value());
+        client_id_, key, replica_type, tenant_id_.value(), dfs_epoch);
     timer.LogResponseExpected(result);
     return result;
 }
 
 std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchUpsertRevoke(
-    const std::vector<std::string>& keys) {
+    const std::vector<std::string>& keys, const UUID& dfs_epoch) {
     ScopedVLogTimer timer(1, "MasterClient::BatchUpsertRevoke");
     timer.LogRequest("keys_count=", keys.size());
 
     auto result =
         invoke_batch_rpc<&WrappedMasterService::BatchUpsertRevoke, void>(
-            keys.size(), client_id_, keys, tenant_id_.value());
+            keys.size(), client_id_, keys, tenant_id_.value(), dfs_epoch);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
 }
@@ -1118,13 +1280,19 @@ tl::expected<PingResponse, ErrorCode> MasterClient::Ping() {
         ping_pool =
             ha_connection_policy_enabled_.load(std::memory_order_acquire)
                 ? ha_control_client_accessor_.GetClientPool()
-                : client_accessor_.GetClientPool();
+                : client_accessor_->GetClientPool();
     }
     auto result =
         invoke_rpc_with_client_pool<&WrappedMasterService::Ping, PingResponse>(
             ping_pool, client_id_);
     timer.LogResponseExpected(result);
     return result;
+}
+
+tl::expected<void, ErrorCode> MasterClient::ReportServiceMetrics(
+    const ServiceMetricsSnapshot& snapshot) {
+    return invoke_rpc<&WrappedMasterService::ReportServiceMetrics, void>(
+        client_id_, snapshot);
 }
 
 tl::expected<std::string, ErrorCode> MasterClient::GetFsdir() {
@@ -1233,6 +1401,43 @@ MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
     return result;
 }
 
+std::function<tl::expected<UUID, ErrorCode>()>
+MasterClient::MakeDfsMasterEpochProvider() {
+    return [accessor = client_accessor_]() -> tl::expected<UUID, ErrorCode> {
+        const auto pool = accessor->GetClientPool();
+        if (!pool) return tl::make_unexpected(ErrorCode::RPC_FAIL);
+        return async_simple::coro::syncAwait(
+            [&]() -> async_simple::coro::Lazy<tl::expected<UUID, ErrorCode>> {
+                auto response = co_await pool->send_request(
+                    [&](coro_io::client_reuse_hint,
+                        coro_rpc::coro_rpc_client& client) {
+                        return client.send_request<
+                            &WrappedMasterService::GetDfsMasterEpoch>(
+                            coro_rpc::request_config_t{std::chrono::seconds(2)});
+                    });
+                if (!response) {
+                    co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                }
+                auto result = co_await std::move(*response);
+                if (!result) {
+                    co_return tl::make_unexpected(
+                        result.error().code == coro_rpc::errc::timed_out
+                            ? ErrorCode::RPC_TIMEOUT
+                            : ErrorCode::RPC_FAIL);
+                }
+                co_return result->result();
+            }());
+    };
+}
+
+tl::expected<DfsBucketSnapshotResponse, ErrorCode>
+MasterClient::GetDfsBucketSnapshot(const UUID& client_id,
+                                   const UUID& last_epoch,
+                                   uint64_t last_version) {
+    return invoke_rpc<&WrappedMasterService::GetDfsBucketSnapshot,
+                      DfsBucketSnapshotResponse>(client_id, last_epoch,
+                                                  last_version);
+}
 tl::expected<bool, ErrorCode> MasterClient::PollRemoveAll() {
     ScopedVLogTimer timer(1, "MasterClient::PollRemoveAll");
     timer.LogRequest("client_id=", client_id_);
@@ -1592,6 +1797,18 @@ std::vector<tl::expected<void, ErrorCode>> MasterClient::BatchEvictDiskReplica(
             keys.size(), client_id_, keys, tenant_id, replica_type);
     timer.LogResponse("result=", result.size(), " operations");
     return result;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+MasterClient::BatchInvalidateDfsBuckets(
+    const std::vector<DfsMissingBucketReport>& reports) {
+    ScopedVLogTimer timer(1, "MasterClient::BatchInvalidateDfsBuckets");
+    timer.LogRequest("report_count=", reports.size());
+    auto results = invoke_batch_rpc<
+        &WrappedMasterService::BatchInvalidateDfsBuckets, void>(
+        reports.size(), client_id_, reports, tenant_id_.value());
+    timer.LogResponse("result=", results.size(), " operations");
+    return results;
 }
 
 }  // namespace mooncake

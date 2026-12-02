@@ -3,11 +3,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <fcntl.h>
 #include <algorithm>
 #include <limits>
@@ -28,7 +33,12 @@
 #endif
 
 #include "config.h"
+#include "master_metric_manager.h"
+#include "read_plan.h"
+#include "pinned_buffer_pool.h"
 #include "real_client.h"
+#include "storage/distributed/distributed_storage_backend.h"
+#include "storage/distributed/posix_fs_adapter.h"
 #include "nof/dma_buffer_allocator.h"
 #include "nof/nvmeof_initiator.h"
 #include "tenant_id.h"
@@ -77,6 +87,27 @@ class ScopedEnvVar {
     std::optional<std::string> previous_;
 };
 
+class ScopedEnv {
+   public:
+    explicit ScopedEnv(const char* name) : name_(name) {
+        if (const char* value = std::getenv(name)) {
+            old_value_ = value;
+        }
+    }
+
+    ~ScopedEnv() {
+        if (old_value_) {
+            setenv(name_.c_str(), old_value_->c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+   private:
+    std::string name_;
+    std::optional<std::string> old_value_;
+};
+
 class ScopedMaxMrSize {
    public:
     explicit ScopedMaxMrSize(size_t max_mr_size)
@@ -100,6 +131,32 @@ TEST(TransportRegistrationLimitTest, ClassifiesProtocols) {
     EXPECT_EQ(GetTransportRegistrationLimit("cxi"), kMaxMrSize);
     EXPECT_TRUE(GetTransportRegistrationLimit("ub").has_value());
 }
+
+TEST(LeaseErrorCodeTest, StageValuesAndStringsRemainDistinct) {
+    const std::vector<std::pair<ErrorCode, std::string>> stages{
+        {ErrorCode::BATCH_GET_LEASE_EXPIRED, "BATCH_GET_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_START_LEASE_EXPIRED, "SESSION_START_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_REFRESH_QUERY_LEASE_EXPIRED,
+         "SESSION_REFRESH_QUERY_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_REFRESH_COMMIT_LEASE_EXPIRED,
+         "SESSION_REFRESH_COMMIT_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED,
+         "SESSION_PREFETCH_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_RANGE_LEASE_EXPIRED, "SESSION_RANGE_LEASE_EXPIRED"},
+        {ErrorCode::SESSION_MEMORY_TRANSFER_LEASE_EXPIRED,
+         "SESSION_MEMORY_TRANSFER_LEASE_EXPIRED"}};
+    EXPECT_EQ(toInt(ErrorCode::PROMOTION_ALREADY_EXISTS), -715);
+    EXPECT_EQ(toString(ErrorCode::PROMOTION_ALREADY_EXISTS),
+              "PROMOTION_ALREADY_EXISTS");
+    EXPECT_EQ(toInt(ErrorCode::LEASE_EXPIRED), -707);
+    EXPECT_EQ(toString(ErrorCode::LEASE_EXPIRED), "LEASE_EXPIRED");
+    for (size_t i = 0; i < stages.size(); ++i) {
+        EXPECT_EQ(toInt(stages[i].first), -70701 - static_cast<int>(i));
+        EXPECT_EQ(toString(stages[i].first), stages[i].second);
+    }
+}
+
+bool PinnedPrefetchMemorySupported(size_t required_bytes);
 
 class RealClientTest : public ::testing::Test {
    protected:
@@ -138,6 +195,17 @@ class RealClientTest : public ::testing::Test {
     mooncake::testing::InProcMaster master_;
     std::string master_address_;
     std::string ssd_path_;
+
+    void RequirePinnedUnifiedBuffer(size_t required_bytes) {
+        const char* unified_buffer =
+            std::getenv("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES");
+        if (unified_buffer && std::string(unified_buffer) == "0") return;
+        if (!PinnedPrefetchMemorySupported(required_bytes)) {
+            GTEST_SKIP() << "pinned host memory is unavailable for unified "
+                            "buffer; set MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0 "
+                            "to disable it";
+        }
+    }
 
     void StartMasterAndSetupClient() {
         ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
@@ -262,7 +330,9 @@ TEST_F(RealClientTest, BatchGetIntoUsesSelectedLocalDiskEndpoint) {
     }
 }
 
-TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
+TEST_F(RealClientTest, SessionRangesReadDfs) {
+    ScopedEnvVar unified_buffer(
+        "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "8589934592");
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
                                  "distributed_storage_backend");
@@ -276,6 +346,87 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
     ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
 
+    RequirePinnedUnifiedBuffer(8ULL * 1024 * 1024 * 1024);
+    if (IsSkipped()) return;
+    char path[] = "/tmp/mooncake_session_dfs_XXXXXX";
+    const char* created = mkdtemp(path);
+    ASSERT_NE(created, nullptr);
+    ssd_path_ = created;
+    ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+    ASSERT_TRUE(master_.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(1000).build()));
+    master_address_ = master_.master_address();
+    constexpr char kClientAddress[] = "localhost:17824";
+    ASSERT_EQ(
+        py_client_->setup_real(kClientAddress, "P2PHANDSHAKE", 16 * 1024 * 1024,
+                               16 * 1024 * 1024, "tcp", "", master_address_,
+                               nullptr, "", true, ssd_path_),
+        0);
+
+    constexpr size_t kObjectSize = 4096;
+    const std::string key = "session_dfs";
+    std::string source(kObjectSize, '\0');
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>((i * 7) % 251);
+    }
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_EQ(py_client_->put(key, source, config), 0);
+    ASSERT_EQ(py_client_->batch_replica_clear({key}, kClientAddress).size(), 1);
+
+    const auto replicas = py_client_->get_replica_desc(key);
+    ASSERT_EQ(replicas.size(), 1);
+    ASSERT_TRUE(replicas.front().is_dfs_replica());
+
+    std::string first(512, '\0');
+    std::string second(777, '\0');
+    ASSERT_EQ(py_client_->register_buffer(first.data(), first.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(second.data(), second.size()), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
+
+    auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        {key}, {{first.data(), second.data()}}, {{first.size(), second.size()}},
+        {{127, 2048}});
+    ASSERT_EQ(results,
+              std::vector<int>{static_cast<int>(first.size() + second.size())});
+    EXPECT_EQ(first, source.substr(127, first.size()));
+    EXPECT_EQ(second, source.substr(2048, second.size()));
+
+    // Closing the DFS read policy after session admission must invalidate the
+    // captured DFS choice. The final range-read boundary re-queries replicas;
+    // this DFS-only object therefore fails closed instead of entering DFS.
+    ASSERT_EQ(py_client_->set_dfs_access_policy(false, true), 0);
+    results = py_client_->batch_get_into_multi_buffer_ranges(
+        {key}, {{first.data(), second.data()}}, {{first.size(), second.size()}},
+        {{127, 2048}});
+    EXPECT_EQ(results,
+              std::vector<int>{
+                  static_cast<int>(toInt(ErrorCode::INVALID_REPLICA))});
+
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(first.data()), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(second.data()), 0);
+}
+
+TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "8589934592");
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend");
+    ScopedEnvVar local_buffer("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216");
+    ScopedEnvVar dfs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar dfs_shards("MOONCAKE_DFS_SHARD_COUNT", "1");
+    ScopedEnvVar dfs_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar dfs_alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    RequirePinnedUnifiedBuffer(8ULL * 1024 * 1024 * 1024);
+    if (IsSkipped()) return;
     char path[] = "/tmp/mooncake_session_dfs_XXXXXX";
     const char* created = mkdtemp(path);
     ASSERT_NE(created, nullptr);
@@ -315,15 +466,7 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     ASSERT_EQ(py_client_->register_buffer(second.data(), second.size()), 0);
     ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
 
-    auto client_buffer_allocator =
-        std::move(py_client_->client_buffer_allocator_);
     auto results = py_client_->batch_get_into_multi_buffer_ranges(
-        {key}, {{first.data()}}, {{first.size()}}, {{127}});
-    ASSERT_EQ(results, std::vector<int>{static_cast<int>(
-                           toInt(ErrorCode::NO_AVAILABLE_HANDLE))});
-    py_client_->client_buffer_allocator_ = std::move(client_buffer_allocator);
-
-    results = py_client_->batch_get_into_multi_buffer_ranges(
         {key}, {{first.data(), second.data()}}, {{first.size(), second.size()}},
         {{127, 2048}});
     ASSERT_EQ(results,
@@ -341,6 +484,872 @@ TEST_F(RealClientTest, SessionRangesReadDfsAndPropagateShortRead) {
     EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
     EXPECT_EQ(py_client_->unregister_buffer(first.data()), 0);
     EXPECT_EQ(py_client_->unregister_buffer(second.data()), 0);
+}
+
+// DFS-only objects for the waiting-queue prefetch tests. The variables stay
+// set so cached reads use the unified DFS buffer.
+struct DfsPrefetchTestEnv {
+    ScopedEnvVar local_memcpy{"MC_STORE_MEMCPY", "1"};
+    ScopedEnvVar prefetch_ratio{"MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "1.0"};
+    ScopedEnvVar read_chunk{"MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "4096"};
+    ScopedEnvVar write_chunk{"MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "4096"};
+    ScopedEnvVar use_uring{"MOONCAKE_OFFLOAD_USE_URING", "0"};
+    ScopedEnvVar legacy_use_uring{"MOONCAKE_USE_URING", "0"};
+    ScopedEnvVar enable_dfs{"MOONCAKE_ENABLE_DFS", "1"};
+    ScopedEnvVar storage_backend{"MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+                                 "distributed_storage_backend"};
+    ScopedEnvVar local_buffer{"MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES",
+                              "16777216"};
+    ScopedEnvVar dfs_adapter{"MOONCAKE_DFS_FS_ADAPTER", "posix"};
+    ScopedEnvVar dfs_shards{"MOONCAKE_DFS_SHARD_COUNT", "1"};
+    ScopedEnvVar dfs_capacity{"MOONCAKE_DFS_SHARD_CAPACITY", "16777216"};
+    ScopedEnvVar dfs_alignment{"MOONCAKE_DFS_ALIGNMENT", "4096"};
+    ScopedEnvVar dfs_eviction{"MOONCAKE_DFS_EVICTION_ENABLED", "0"};
+    ScopedEnvVar dfs_deferred_free{"MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0"};
+    ScopedEnvVar dfs_single_tenant{"MOONCAKE_DFS_SINGLE_TENANT", "true"};
+};
+
+constexpr size_t kDfsPrefetchObjectSize = 4096;
+
+std::string DfsPrefetchSource(size_t seed) {
+    std::string source(kDfsPrefetchObjectSize, '\0');
+    for (size_t i = 0; i < source.size(); ++i) {
+        source[i] = static_cast<char>((i * 7 + seed * 13) % 251);
+    }
+    return source;
+}
+
+// Whether this machine can provide the pinned (and, on HIP, mapped) host
+// memory the prefetch arena needs. Only this hardware capability may skip
+// the arena success tests; an unavailable arena is otherwise a failure.
+bool PinnedPrefetchMemorySupported(size_t required_bytes) {
+#if defined(USE_HIP)
+    constexpr bool kMappedRequired = true;
+#else
+    constexpr bool kMappedRequired = false;
+#endif
+    auto probe = PinnedBufferPool::AllocatePinned(required_bytes,
+                                                  kMappedRequired);
+    return probe.pinned_host.addr != nullptr &&
+           (!kMappedRequired || probe.device_data != nullptr);
+}
+
+class CompletionReadAdapter : public PosixFsAdapter {
+   public:
+    std::function<void()> after_read;
+    tl::expected<size_t, ErrorCode> DirectReadAt(int fd, iovec* iov, int iovcnt,
+                                                 int64_t offset) override {
+        auto result = PosixFsAdapter::DirectReadAt(fd, iov, iovcnt, offset);
+        if (after_read) after_read();
+        return result;
+    }
+};
+
+class RealClientDfsPrefetchTest : public RealClientTest {
+   protected:
+    // Starts the in-proc master and a DFS-backed client whose DFS root is a
+    // fresh temporary directory, then stores DFS-only objects for keys.
+    void StartDfsClientWithObjects(const char* client_address,
+                                   const std::vector<std::string>& keys,
+                                   bool enable_dfs_prefetch = true) {
+        const char* unified_buffer =
+            std::getenv("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES");
+        constexpr size_t kDefaultUnifiedBufferSize = 8ULL * 1024 * 1024 * 1024;
+        size_t required_bytes = kDefaultUnifiedBufferSize;
+        bool explicitly_disabled = unified_buffer &&
+                                   std::string(unified_buffer) == "0";
+        if (unified_buffer && !explicitly_disabled) {
+            char* end = nullptr;
+            errno = 0;
+            const auto parsed = std::strtoull(unified_buffer, &end, 10);
+            if (end != unified_buffer && *end == '\0' && errno == 0 &&
+                parsed <= std::numeric_limits<size_t>::max()) {
+                required_bytes = static_cast<size_t>(parsed);
+            }
+        }
+        if (!explicitly_disabled &&
+            !PinnedPrefetchMemorySupported(required_bytes)) {
+            GTEST_SKIP() << "pinned host memory is unavailable on this machine; "
+                            "set MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES=0 to "
+                            "disable the unified DFS buffer";
+        }
+        char path[] = "/tmp/mooncake_dfs_prefetch_XXXXXX";
+        const char* created = mkdtemp(path);
+        ASSERT_NE(created, nullptr);
+        ssd_path_ = created;
+        dfs_root_.emplace("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+
+        ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                      .set_default_kv_lease_ttl(1000)
+                                      .build()));
+        master_address_ = master_.master_address();
+        ASSERT_EQ(py_client_->setup_real(client_address, "P2PHANDSHAKE",
+                                         16 * 1024 * 1024, 16 * 1024 * 1024,
+                                         "tcp", "", master_address_, nullptr,
+                                         "", true, ssd_path_, "default", false,
+                                         DEFAULT_CLIENT_HTTP_PORT,
+                                         enable_dfs_prefetch),
+                  0);
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        std::chrono::steady_clock::time_point read_lease_deadline{};
+        for (size_t i = 0; i < keys.size(); ++i) {
+            sources_.push_back(DfsPrefetchSource(i + 1));
+            ASSERT_EQ(py_client_->put(keys[i], sources_[i], config), 0);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            bool complete = false;
+            do {
+                const auto query = py_client_->client_->Query(keys[i]);
+                if (query)
+                    read_lease_deadline = std::chrono::steady_clock::now() +
+                                          std::chrono::seconds(1);
+                complete =
+                    query &&
+                    std::any_of(query->replicas.begin(), query->replicas.end(),
+                                [](const auto& replica) {
+                                    return replica.is_dfs_replica() &&
+                                           replica.status ==
+                                               ReplicaStatus::COMPLETE;
+                                });
+                if (!complete)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } while (!complete && std::chrono::steady_clock::now() < deadline);
+            ASSERT_TRUE(complete);
+        }
+        // Polling async BUCKET publication grants a read lease; clear after it.
+        std::this_thread::sleep_until(read_lease_deadline +
+                                      std::chrono::milliseconds(1));
+        ASSERT_EQ(py_client_->batch_replica_clear(keys, client_address).size(),
+                  keys.size());
+        for (const auto& key : keys) {
+            const auto replicas = py_client_->get_replica_desc(key);
+            ASSERT_EQ(replicas.size(), 1);
+            ASSERT_TRUE(replicas.front().is_dfs_replica());
+        }
+    }
+
+    // Requires a usable prefetch arena on machines that support pinned
+    // memory; skips only when the hardware capability is missing.
+    void RequirePrefetchArena() {
+        if (!PinnedPrefetchMemorySupported(4096)) {
+            GTEST_SKIP() << "pinned host memory is unavailable on this machine";
+        }
+        ASSERT_TRUE(py_client_->dfs_prefetch_arena_available())
+            << py_client_->dfs_prefetch_arena_status();
+        EXPECT_EQ(py_client_->dfs_prefetch_arena_status(), "ready");
+    }
+
+    // Reads [offset, offset + size) of key into a registered host buffer.
+    // With cache_only, the general staging allocator is removed for the
+    // read, so success proves the bytes came from the prefetch arena.
+    void ExpectRead(const std::string& key, size_t source_index, size_t offset,
+                    bool cache_only) {
+        std::string destination(1024, '\0');
+        ASSERT_EQ(
+            py_client_->register_buffer(destination.data(), destination.size()),
+            0);
+        std::shared_ptr<ClientBufferAllocator> fallback_allocator;
+        std::optional<BufferHandle> unified_fallback_block;
+        if (cache_only) {
+            fallback_allocator =
+                std::move(py_client_->client_buffer_allocator_);
+            if (py_client_->file_storage_) {
+                const auto report =
+                    py_client_->file_storage_->UnifiedBufferReport();
+                if (report.largestFreeRegion > 0) {
+                    unified_fallback_block =
+                        py_client_->file_storage_->AllocatePinnedStagingBuffer(
+                            report.largestFreeRegion, 1);
+                }
+            }
+        }
+        auto results = py_client_->batch_get_into_multi_buffer_ranges(
+            {key}, {{destination.data()}}, {{destination.size()}}, {{offset}});
+        if (cache_only) {
+            py_client_->client_buffer_allocator_ =
+                std::move(fallback_allocator);
+        }
+        EXPECT_EQ(results,
+                  std::vector<int>{static_cast<int>(destination.size())});
+        EXPECT_EQ(destination,
+                  sources_[source_index].substr(offset, destination.size()));
+        EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+    }
+
+    static int NoAvailableHandle() {
+        return static_cast<int>(toInt(ErrorCode::NO_AVAILABLE_HANDLE));
+    }
+
+    void InstallBucketReadHook(std::function<void()> hook,
+                               uint64_t read_timeout_ms = 10000) {
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = ssd_path_;
+        DistributedStorageConfig config;
+        config.fsdir = ssd_path_;
+        config.allocator_type = DfsAllocatorType::BUCKET;
+        config.fs_adapter_type = "posix";
+        config.batch_get_timeout_ms = read_timeout_ms;
+        config.batch_timeout_fixed_ms = 0;
+        auto adapter = std::make_unique<CompletionReadAdapter>();
+        adapter->after_read = std::move(hook);
+        auto backend = std::make_shared<DistributedStorageBackend>(
+            file_config, config, std::move(adapter),
+            py_client_->client_->GetDfsRootIdentity());
+        ASSERT_TRUE(backend->Init());
+        py_client_->client_->SetDfsStorageBackend(std::move(backend));
+    }
+
+    void SetSessionDeadline(const std::string& key,
+                            std::chrono::steady_clock::time_point deadline) {
+        std::lock_guard<std::mutex> lock(py_client_->session_mutex_);
+        const auto snapshot = py_client_->get_sessions_.at(key);
+        py_client_->get_sessions_.erase(key);
+        py_client_->get_sessions_.emplace(
+            key, QueryResult(std::vector(snapshot.replicas), deadline,
+                             snapshot.object_checksum));
+    }
+
+    void ExpectArenaReleased() {
+        // Timed DFS workers can briefly retain an owner after signaling
+        // success.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        const auto capacity =
+            py_client_->file_storage_->UnifiedBufferCapacity();
+        while (py_client_->file_storage_->UnifiedBufferReport()
+                       .totalFreeSpace != capacity &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        EXPECT_EQ(py_client_->file_storage_->UnifiedBufferReport()
+                      .totalFreeSpace,
+                  capacity);
+    }
+
+    std::optional<ScopedEnvVar> dfs_root_;
+    std::vector<std::string> sources_;
+};
+
+// CPU tests exercise ownership and host copies; this does not simulate DMA.
+class CpuPrefetchDevice : public device::AcceleratorDevice {
+   public:
+    bool enabled = false;
+    device::AcceleratorVendor Vendor() const override {
+        return device::AcceleratorVendor::kSunrise;
+    }
+    bool Available(bool = false) const override { return enabled; }
+    device::PointerInfo QueryPointer(const void*) const override {
+        return {device::MemoryKind::kHost, -1};
+    }
+    int32_t CurrentDeviceId() const override { return -1; }
+    void SetContext(int32_t) const override {}
+    bool Copy(void* dst, const void* src, size_t size,
+              device::CopyDirection) const override {
+        std::memcpy(dst, src, size);
+        return true;
+    }
+    PinnedHostBuffer AllocatePinnedHost(size_t size) const override {
+        void* ptr = nullptr;
+        if (posix_memalign(&ptr, 4096, size) != 0) return {};
+        return {ptr, size, std::free};
+    }
+};
+CpuPrefetchDevice cpu_prefetch_device;
+
+class RealClientLeasePrefetchTest : public RealClientDfsPrefetchTest {
+   protected:
+    void SetUp() override {
+        if (!PinnedPrefetchMemorySupported(4096)) {
+            previous_device_ = device::GetAcceleratorRegistry().GetDevice(
+                device::AcceleratorVendor::kSunrise);
+            cpu_prefetch_device.enabled = true;
+            device::AcceleratorDeviceRegistrar registration(
+                cpu_prefetch_device);
+            device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+            simulated_ = true;
+        }
+        RealClientDfsPrefetchTest::SetUp();
+    }
+    void TearDown() override {
+        RealClientDfsPrefetchTest::TearDown();
+        if (simulated_) {
+            cpu_prefetch_device.enabled = false;
+            if (previous_device_) {
+                device::AcceleratorDeviceRegistrar registration(
+                    *previous_device_);
+            }
+            device::GetAcceleratorRegistry().RuntimeAccelerators(true);
+        }
+    }
+    bool simulated_ = false;
+    const device::AcceleratorDevice* previous_device_ = nullptr;
+};
+
+TEST_F(RealClientLeasePrefetchTest,
+       BucketPrefetchKeepsCacheAcrossLeaseDeadline) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys{"prefetch_crosses_lease"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17835", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::time_point::max());
+    ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook([this, key = keys[0]] {
+        // Entry validation has already succeeded. Expire the session at the
+        // read-completion boundary without relying on a scheduling window.
+        SetSessionDeadline(key, std::chrono::steady_clock::now());
+    }));
+    EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{0});
+    ASSERT_EQ(py_client_->get_sessions_.count(keys[0]), 1u);
+    EXPECT_TRUE(py_client_->get_sessions_.at(keys[0]).IsLeaseExpired());
+    ASSERT_EQ(py_client_->get_session_prefetch_cache_.count(keys[0]), 1u);
+    auto handle =
+        py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle;
+    ASSERT_TRUE(handle && handle->ptr());
+    EXPECT_EQ(
+        std::memcmp(handle->ptr(), sources_[0].data(), sources_[0].size()), 0);
+
+    // Existing range-entry expiry remains enforced; refresh first to reuse
+    // bytes.
+    ASSERT_EQ(py_client_->batch_get_session_refresh(keys), std::vector<int>{0});
+    EXPECT_EQ(py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle,
+              handle);
+    ExpectRead(keys[0], 0, 128, /*cache_only=*/true);
+    handle.reset();
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    ExpectArenaReleased();
+}
+
+TEST_F(RealClientLeasePrefetchTest,
+       BucketPrefetchRejectsRetiredOrChangedSession) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys{"prefetch_invalid_session"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17836", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    for (bool retire : {true, false}) {
+        SCOPED_TRACE(retire);
+        ASSERT_EQ(py_client_->batch_get_session_start(keys),
+                  std::vector<int>{0});
+        ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook([&, retire] {
+            if (retire) {
+                py_client_->batch_get_session_end(keys);
+            } else {
+                std::lock_guard<std::mutex> lock(py_client_->session_mutex_);
+                const auto snapshot = py_client_->get_sessions_.at(keys[0]);
+                auto replicas = snapshot.replicas;
+                replicas[0].get_dfs_descriptor().offset += 4096;
+                py_client_->get_sessions_.erase(keys[0]);
+                py_client_->get_sessions_.emplace(
+                    keys[0],
+                    QueryResult(std::move(replicas), snapshot.lease_timeout,
+                                snapshot.object_checksum));
+            }
+        }));
+        EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+                  std::vector<int>{toInt(retire ? ErrorCode::INVALID_PARAMS
+                                                : ErrorCode::INVALID_REPLICA)});
+        EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+        EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+        ExpectArenaReleased();
+    }
+}
+
+TEST_F(RealClientLeasePrefetchTest,
+       PrefetchEntryRejectsExpiredLeaseAndInvalidBuffer) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys{"prefetch_expired_entry"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17837", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    ASSERT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::now());
+    EXPECT_EQ(
+        py_client_->batch_get_session_prefetch(keys),
+        std::vector<int>{toInt(ErrorCode::SESSION_PREFETCH_LEASE_EXPIRED)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    ExpectArenaReleased();
+
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    auto invalid = py_client_->AllocatePrefetchArenaRegion(1024, 4096);
+    ASSERT_TRUE(invalid);
+    py_client_->get_session_prefetch_cache_.emplace(
+        keys[0], PrefetchedSessionBuffer{std::move(invalid), 4096});
+    EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{NoAvailableHandle()});
+    EXPECT_TRUE(py_client_->get_session_prefetch_cache_.empty());
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest, DfsBatchGetIntoPreservesDuplicateTargets) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+    const std::vector<std::string> keys{"dfs_into_duplicates"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17838", keys));
+    std::vector<std::string> outputs(2, std::string(sources_[0].size(), '?'));
+    for (auto& output : outputs) {
+        ASSERT_EQ(py_client_->register_buffer(output.data(), output.size()), 0);
+    }
+    const auto results = py_client_->batch_get_into(
+        {keys[0], keys[0]}, {outputs[0].data(), outputs[1].data()},
+        {outputs[0].size(), outputs[1].size()});
+    EXPECT_EQ(results, std::vector<int64_t>(2, sources_[0].size()));
+    EXPECT_EQ(outputs[0], sources_[0]);
+    EXPECT_EQ(outputs[1], sources_[0]);
+    for (auto& output : outputs) {
+        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+    }
+}
+
+TEST_F(RealClientDfsPrefetchTest, DfsSessionRangesPreserveDuplicateRequests) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+    const std::vector<std::string> keys{"dfs_range_duplicates"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17839", keys));
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::time_point::max());
+    std::vector<std::string> outputs{std::string(512, '?'),
+                                     std::string(333, '?'),
+                                     std::string(777, '?')};
+    for (auto& output : outputs) {
+        ASSERT_EQ(py_client_->register_buffer(output.data(), output.size()), 0);
+    }
+    // The invalid middle operation must not shift the two valid requests.
+    const auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        {keys[0], keys[0], keys[0]},
+        {{outputs[0].data()}, {outputs[1].data()}, {outputs[2].data()}},
+        {{outputs[0].size()}, {outputs[1].size()}, {outputs[2].size()}},
+        {{127}, {sources_[0].size()}, {2048}});
+    EXPECT_EQ(results,
+              (std::vector<int>{512, toInt(ErrorCode::INVALID_PARAMS), 777}));
+    EXPECT_EQ(outputs[0], sources_[0].substr(127, 512));
+    EXPECT_EQ(outputs[1], std::string(333, '?'));
+    EXPECT_EQ(outputs[2], sources_[0].substr(2048, 777));
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    for (auto& output : outputs) {
+        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+    }
+}
+
+TEST_F(RealClientDfsPrefetchTest, DuplicateDfsTimeoutKeepsTemporaryBuffersAlive) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+    ScopedEnvVar timeout("MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS", "100");
+    ScopedEnvVar fixed_timeout("MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS", "0");
+    const std::vector<std::string> keys{"dfs_duplicate_timeout"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17840", keys));
+    // Ordinary reads, duplicate ranges in one chunk, then one range per chunk.
+    for (int chunk_size : {0, 8192, 4096}) {
+        SCOPED_TRACE(chunk_size);
+        const auto chunk_bytes =
+            std::to_string(chunk_size == 0 ? 8192 : chunk_size);
+        py_client_->SetDfsReadChunkSize(
+            static_cast<size_t>(std::stoull(chunk_bytes)));
+        std::vector<std::string> outputs(2, std::string(sources_[0].size(), '?'));
+        for (auto& output : outputs) {
+            ASSERT_EQ(py_client_->register_buffer(output.data(), output.size()),
+                      0);
+        }
+        // A destroyed promise also wakes wait(), so a fatal assertion cannot
+        // strand the worker and deadlock fixture teardown.
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        auto reads = std::make_shared<std::atomic<size_t>>(0);
+        ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook(
+            [released, reads] {
+                ++*reads;
+                released.wait();
+            },
+            100));
+        const auto free_before =
+            py_client_->client_buffer_allocator_->storageReport().totalFreeSpace;
+        std::vector<int64_t> results;
+        if (chunk_size != 0) {
+            ASSERT_EQ(py_client_->batch_get_session_start(keys),
+                      std::vector<int>{0});
+            SetSessionDeadline(keys[0],
+                               std::chrono::steady_clock::time_point::max());
+            auto range_results = py_client_->batch_get_into_multi_buffer_ranges(
+                {keys[0], keys[0]}, {{outputs[0].data()}, {outputs[1].data()}},
+                {{outputs[0].size()}, {outputs[1].size()}}, {{0}, {0}});
+            results.assign(range_results.begin(), range_results.end());
+        } else {
+            results = py_client_->batch_get_into(
+                {keys[0], keys[0]}, {outputs[0].data(), outputs[1].data()},
+                {outputs[0].size(), outputs[1].size()});
+        }
+        EXPECT_EQ(results, std::vector<int64_t>(
+                               2, toInt(ErrorCode::DFS_BATCH_GET_TIMEOUT)));
+        EXPECT_GE(reads->load(), 1u);
+        const size_t live_objects = chunk_size == 4096 ? 1 : 2;
+        EXPECT_LE(py_client_->client_buffer_allocator_->storageReport()
+                      .totalFreeSpace,
+                  free_before - live_objects * sources_[0].size());
+        release.set_value();
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (py_client_->client_buffer_allocator_->storageReport()
+                       .totalFreeSpace != free_before &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        EXPECT_EQ(py_client_->client_buffer_allocator_->storageReport()
+                      .totalFreeSpace,
+                  free_before);
+        if (chunk_size == 4096) {
+            // A timeout in the first chunk must skip the remaining chunk.
+            EXPECT_EQ(reads->load(), 1u);
+        }
+        EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+        for (auto& output : outputs) {
+            EXPECT_EQ(output, std::string(sources_[0].size(), '?'));
+            EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+        }
+    }
+}
+
+TEST_F(RealClientDfsPrefetchTest, FailsWithoutArenaAndOrdinaryReadWorks) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+    const std::vector<std::string> keys = {"dfs_prefetch_no_arena"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17826", keys));
+    if (IsSkipped()) return;
+
+    EXPECT_FALSE(py_client_->dfs_prefetch_arena_available());
+    EXPECT_EQ(py_client_->dfs_prefetch_arena_status(),
+              "unavailable: unified DFS buffer is not initialized");
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+
+    // No dedicated arena: the prefetch fails instead of allocating pinned
+    // memory at runtime or borrowing the restore arena.
+    EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{NoAvailableHandle()});
+    ExpectRead(keys[0], 0, 512, /*cache_only=*/false);
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest, DisabledPrefetchKeepsOrdinaryReadWorking) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys = {"dfs_prefetch_disabled_read"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects(
+        "localhost:17830", keys, /*enable_dfs_prefetch=*/false));
+    if (IsSkipped()) return;
+
+    EXPECT_FALSE(py_client_->dfs_prefetch_arena_available());
+    EXPECT_EQ(py_client_->dfs_prefetch_arena_status(), "disabled");
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{NoAvailableHandle()});
+
+    ExpectRead(keys[0], 0, 512, /*cache_only=*/false);
+
+    // Keep the ordinary allocator available: an exhausted unified buffer must
+    // reject the read instead of silently borrowing from that allocator.
+    const auto report = py_client_->file_storage_->UnifiedBufferReport();
+    auto occupied = py_client_->file_storage_->AllocatePinnedStagingBuffer(
+        report.largestFreeRegion, 1);
+    ASSERT_TRUE(occupied.has_value());
+    std::string destination(1024, '?');
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+    const auto exhausted = py_client_->batch_get_into_multi_buffer_ranges(
+        {keys[0]}, {{destination.data()}}, {{destination.size()}}, {{512}});
+    EXPECT_EQ(exhausted, std::vector<int>{NoAvailableHandle()});
+    EXPECT_EQ(destination, std::string(destination.size(), '?'));
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+    occupied.reset();
+    ExpectRead(keys[0], 0, 512, /*cache_only=*/false);
+
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest, StartupDisableKeepsUnifiedArenaForOtherUsers) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys = {"dfs_prefetch_startup_disable"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17831", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+
+    ASSERT_NE(py_client_->file_storage_, nullptr);
+    const size_t capacity =
+        py_client_->file_storage_->UnifiedBufferCapacity();
+    ASSERT_EQ(capacity, 24576);
+    EXPECT_EQ(
+        py_client_->file_storage_->UnifiedBufferReport().totalFreeSpace,
+        capacity);
+
+    auto borrowed = py_client_->file_storage_->AllocatePinnedPrefetchBuffer(
+        512, 64);
+    ASSERT_TRUE(borrowed.has_value());
+    EXPECT_TRUE(py_client_->disable_dfs_prefetch());
+    EXPECT_FALSE(py_client_->dfs_prefetch_arena_available());
+    EXPECT_EQ(py_client_->dfs_prefetch_arena_status(), "disabled");
+    EXPECT_EQ(py_client_->file_storage_->UnifiedBufferCapacity(), capacity);
+    EXPECT_LT(py_client_->file_storage_->UnifiedBufferReport().totalFreeSpace,
+              capacity);
+}
+
+TEST_F(RealClientDfsPrefetchTest, StartupDisableRefusesActiveSession) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    const std::vector<std::string> keys = {"dfs_prefetch_disable_active"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17832", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    EXPECT_FALSE(py_client_->disable_dfs_prefetch());
+    EXPECT_TRUE(py_client_->dfs_prefetch_arena_available());
+    EXPECT_EQ(py_client_->file_storage_->UnifiedBufferCapacity(), 24576);
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest,
+       RestoreReadsAreChunkedAndOversizedEntryFailsIndividually) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "24576");
+    ScopedEnvVar restore_chunk("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES",
+                               "4096");
+    if (!PinnedPrefetchMemorySupported(4096)) {
+        GTEST_SKIP() << "pinned host memory is unavailable on this machine";
+    }
+
+    const std::vector<std::string> keys = {
+        "dfs_restore_chunk_first", "dfs_restore_chunk_oversized",
+        "dfs_restore_chunk_third", "dfs_restore_chunk_fourth"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects(
+        "localhost:17834", {keys[0], keys[2], keys[3]}));
+    ASSERT_TRUE(py_client_->file_storage_);
+    ASSERT_TRUE(py_client_->file_storage_->HasPinnedRestoreArena());
+
+    std::string oversized_source(2 * kDfsPrefetchObjectSize, 'x');
+    for (size_t i = 0; i < oversized_source.size(); ++i) {
+        oversized_source[i] = static_cast<char>((i * 11 + 9) % 251);
+    }
+    sources_.insert(sources_.begin() + 1, oversized_source);
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 1;
+    ASSERT_EQ(py_client_->put(keys[1], oversized_source, config), 0);
+    ASSERT_EQ(py_client_->batch_replica_clear({keys[1]}, "localhost:17834")
+                  .size(),
+              1);
+    const auto oversized_replicas = py_client_->get_replica_desc(keys[1]);
+    ASSERT_EQ(oversized_replicas.size(), 1);
+    ASSERT_TRUE(oversized_replicas.front().is_dfs_replica());
+
+    std::vector<std::string> destinations;
+    std::vector<std::vector<void *>> buffers;
+    std::vector<std::vector<size_t>> sizes;
+    std::vector<std::vector<size_t>> offsets;
+    destinations.reserve(keys.size());
+    buffers.reserve(keys.size());
+    sizes.reserve(keys.size());
+    offsets.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        destinations.emplace_back(sources_[i].size(), '\0');
+        ASSERT_EQ(py_client_->register_buffer(destinations.back().data(),
+                                              destinations.back().size()),
+                  0);
+        buffers.push_back({destinations.back().data()});
+        sizes.push_back({destinations.back().size()});
+        offsets.push_back({0});
+    }
+
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+    auto fallback_allocator = std::move(py_client_->client_buffer_allocator_);
+    const auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        keys, buffers, sizes, offsets);
+    py_client_->client_buffer_allocator_ = std::move(fallback_allocator);
+
+    EXPECT_EQ(results,
+              (std::vector<int>{static_cast<int>(kDfsPrefetchObjectSize),
+                                NoAvailableHandle(),
+                                static_cast<int>(kDfsPrefetchObjectSize),
+                                static_cast<int>(kDfsPrefetchObjectSize)}));
+    EXPECT_EQ(destinations[0], sources_[0]);
+    EXPECT_EQ(destinations[2], sources_[2]);
+    EXPECT_EQ(destinations[3], sources_[3]);
+    EXPECT_EQ(destinations[1], std::string(oversized_source.size(), '\0'));
+
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    for (auto &destination : destinations) {
+        EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+    }
+}
+
+TEST_F(RealClientTest, DfsPrefetchArenaUnavailableWithoutFileStorage) {
+    StartMasterAndSetupClient();
+    EXPECT_FALSE(py_client_->dfs_prefetch_arena_available());
+    EXPECT_EQ(py_client_->dfs_prefetch_arena_status(),
+              "unavailable: no FileStorage (SSD offload disabled)");
+
+    // Memory replicas never need DFS staging and still succeed.
+    const std::string key = "dfs_prefetch_no_file_storage";
+    ASSERT_EQ(py_client_->put(key, std::string(4096, 'm')), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_prefetch({key}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest, UsesDedicatedArenaAndFailsPerKeyWhenFull) {
+    DfsPrefetchTestEnv dfs_env;
+    // 64 KiB buffer, 4 KiB chunks. Read protection is four aligned chunks
+    // (4 x 8 KiB = 32 KiB, exactly C/2 so it is not clamped) and write
+    // protection is one (8 KiB), leaving 24 KiB. A 0.125 ratio caps prefetch
+    // at 8 KiB, which holds one staged object but not two.
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "65536");
+    ScopedEnvVar prefetch_ratio("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO", "0.125");
+    const std::vector<std::string> keys = {"dfs_prefetch_cached",
+                                           "dfs_prefetch_overflow"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17827", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    // Pin the premise of the size arithmetic above. If the admission limits
+    // ever change, this fails here instead of looking like an arena bug.
+    ASSERT_NE(py_client_->file_storage_, nullptr);
+    ASSERT_EQ(py_client_->file_storage_->UnifiedPrefetchLimitBytes(),
+              size_t{8192});
+    const std::string endpoint = "198.51.100.88:45305";
+    ASSERT_EQ(py_client_->client_->SetServiceEndpoint(endpoint), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+
+    ASSERT_EQ(py_client_->batch_get_session_prefetch({keys[0]}),
+              std::vector<int>{0});
+    // The two objects only fit one at a time if each lands on a 4 KiB boundary;
+    // otherwise each would need a padded 8 KiB allocation and the first
+    // prefetch below would already fail. Assert the assumption so a misaligned
+    // base is reported as such.
+    const auto& first_handle =
+        py_client_->get_session_prefetch_cache_.at(keys[0]).buffer_handle;
+    ASSERT_TRUE(first_handle && first_handle->ptr());
+    ASSERT_EQ(reinterpret_cast<uintptr_t>(first_handle->ptr()) % 4096,
+              uintptr_t{0});
+    EXPECT_EQ(first_handle->allocation_size(), size_t{4096});
+    // keys[0] is served from the prefetch cache; keys[1] needs a new region
+    // and fails on its own because the arena is full.
+    EXPECT_EQ(py_client_->batch_get_session_prefetch(keys),
+              (std::vector<int>{0, NoAvailableHandle()}));
+
+    ExpectRead(keys[0], 0, 100, /*cache_only=*/true);
+    // The ordinary read path is unaffected by the full prefetch arena.
+    ExpectRead(keys[1], 1, 300, /*cache_only=*/false);
+
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    // Ending the session returns the region: a new prefetch fits again.
+    ASSERT_EQ(py_client_->batch_get_session_start({keys[1]}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_prefetch({keys[1]}),
+              std::vector<int>{0});
+    EXPECT_EQ(py_client_->batch_get_session_end({keys[1]}), 0);
+
+    // Flush the real range-read observations, including consumption of a
+    // prefetched buffer, through the client -> master reporting path.
+    ASSERT_EQ(py_client_->tearDownAll(), 0);
+    py_client_.reset();
+    const auto metrics = MasterMetricManager::instance().serialize_metrics();
+    const std::string label = "{service_endpoint=\"" + endpoint + "\",mode=\"";
+    EXPECT_NE(metrics.find("mooncake_master_service_l4_read_operations_total" +
+                           label + "prefetch\",result=\"success\"} 2\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.find("mooncake_master_service_l4_read_operations_total" +
+                           label + "on_demand\",result=\"success\"} 1\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.find("mooncake_master_service_l4_restore_bytes_total" +
+                           label + "prefetched\"} 1024\n"),
+              std::string::npos);
+    EXPECT_NE(metrics.find("mooncake_master_service_l4_restore_bytes_total" +
+                           label + "on_demand\"} 1024\n"),
+              std::string::npos);
+}
+
+TEST_F(RealClientDfsPrefetchTest, SharedRootRegionIsReleasedAfterLastKey) {
+    DfsPrefetchTestEnv dfs_env;
+    // Room for exactly the two objects read by one prefetch call. The budget
+    // is what is left after the read and write protections (four read chunks
+    // and one write chunk by default), so the buffer has to be 48 KiB to leave
+    // 16 KiB of prefetch.
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "49152");
+    const std::vector<std::string> keys = {
+        "dfs_prefetch_root_a", "dfs_prefetch_root_b", "dfs_prefetch_root_c"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17828", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+
+    // keys[0] and keys[1] share one root region that fills the arena.
+    ASSERT_EQ(py_client_->batch_get_session_prefetch({keys[0], keys[1]}),
+              (std::vector<int>{0, 0}));
+    EXPECT_EQ(py_client_->batch_get_session_prefetch({keys[2]}),
+              std::vector<int>{NoAvailableHandle()});
+
+    // Ending the first key's session keeps the root alive for keys[1].
+    ASSERT_EQ(py_client_->batch_get_session_end({keys[0]}), 0);
+    EXPECT_EQ(py_client_->batch_get_session_prefetch({keys[2]}),
+              std::vector<int>{NoAvailableHandle()});
+    ExpectRead(keys[1], 1, 2048, /*cache_only=*/true);
+
+    // The last view returns the whole region to the arena.
+    ASSERT_EQ(py_client_->batch_get_session_end({keys[1]}), 0);
+    EXPECT_EQ(py_client_->batch_get_session_prefetch({keys[2]}),
+              std::vector<int>{0});
+    ExpectRead(keys[2], 2, 0, /*cache_only=*/true);
+    EXPECT_EQ(py_client_->batch_get_session_end({keys[2]}), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest, TearDownWithLivePrefetchedBuffers) {
+    DfsPrefetchTestEnv dfs_env;
+    // Two live prefetched objects need 16 KiB of prefetch budget, which a
+    // 48 KiB buffer leaves after the read and write protections.
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "49152");
+    const std::vector<std::string> keys = {"dfs_prefetch_teardown_a",
+                                           "dfs_prefetch_teardown_b"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17829", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+    ASSERT_EQ(py_client_->batch_get_session_prefetch(keys),
+              (std::vector<int>{0, 0}));
+
+    // Sessions and their prefetched region are still live. Teardown must
+    // release them before FileStorage and stay idempotent; the fixture
+    // tears down and destroys the client again afterwards.
+    EXPECT_EQ(py_client_->tearDownAll(), 0);
+    EXPECT_EQ(py_client_->tearDownAll(), 0);
 }
 
 #ifdef MOONCAKE_TEST_CUDA_H2D
@@ -436,7 +1445,9 @@ TEST_F(RealClientTest, SessionRangesReadDfsIntoGpuUsesPinnedArena) {
 
     ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
     ScopedEnvVar pinned_restore_arena(
-        "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES", "1048576");
+        "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "1048576");
+    ScopedEnvVar read_chunk("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "4096");
+    ScopedEnvVar write_chunk("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "4096");
     ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
     ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
                                  "distributed_storage_backend");
@@ -449,6 +1460,8 @@ TEST_F(RealClientTest, SessionRangesReadDfsIntoGpuUsesPinnedArena) {
     ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
     ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
     ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+    RequirePinnedUnifiedBuffer(1ULL * 1024 * 1024);
+    if (IsSkipped()) return;
 
     char path[] = "/tmp/mooncake_session_dfs_gpu_XXXXXX";
     const char* created = mkdtemp(path);
@@ -496,8 +1509,8 @@ TEST_F(RealClientTest, SessionRangesReadDfsIntoGpuUsesPinnedArena) {
     ASSERT_EQ(py_client_->register_buffer(gpu_destination, kRangeSize), 0);
     registered = true;
 
-    // Remove the fallback allocator so success proves that device-targeted DFS
-    // staging came from the pinned restore arena.
+    // With the general fallback allocator removed, success proves that DFS
+    // staging was sub-allocated from FileStorage's pinned restore arena.
     auto fallback_allocator = std::move(py_client_->client_buffer_allocator_);
     auto results = py_client_->batch_get_into_multi_buffer_ranges(
         {key}, {{gpu_destination}}, {{kRangeSize}}, {{kSourceOffset}});
@@ -586,10 +1599,14 @@ TEST_F(RealClientTest, PinnedSsdRestoreReadsNonTailRangeIntoGpu) {
     ScopedEnvVar local_memcpy("MC_STORE_MEMCPY", "1");
     ScopedEnvVar heartbeat("MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS", "1");
     ScopedEnvVar pinned_restore_arena(
-        "MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES", "1048576");
+        "MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "1048576");
+    ScopedEnvVar read_chunk("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES", "4096");
+    ScopedEnvVar write_chunk("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES", "4096");
     ScopedEnvVar storage_backend("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
                                  "bucket_storage_backend");
     ScopedEnvVar bucket_keys("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT", "1");
+    RequirePinnedUnifiedBuffer(1048576);
+    if (IsSkipped()) return;
 
     char path[] = "/tmp/mooncake_ssd_pinned_restore_XXXXXX";
     const char* created = mkdtemp(path);
@@ -1782,6 +2799,13 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
         EXPECT_EQ(rc, 0) << "batch_get_session_start should succeed";
     }
 
+    auto prefetch_rcs = py_client_->batch_get_session_prefetch(keys);
+    ASSERT_EQ(prefetch_rcs.size(), kNumKeys);
+    for (auto rc : prefetch_rcs) {
+        EXPECT_EQ(rc, 0)
+            << "non-DFS sessions remain available for ordinary range-get";
+    }
+
     for (size_t layer = 0; layer < kNumLayers; ++layer) {
         std::vector<std::vector<void*>> all_buffers(kNumKeys);
         std::vector<std::vector<size_t>> all_sizes(kNumKeys);
@@ -1820,6 +2844,48 @@ TEST_F(RealClientTest, TestPutGetSessionRanges) {
 
     ASSERT_EQ(py_client_->unregister_buffer(src_data.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst_data.data()), 0);
+}
+
+TEST_F(RealClientTest, ReadPlanBorrowsGetSession) {
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()));
+    master_address_ = master_.master_address();
+    const std::string rdma_devices = (FLAGS_protocol == std::string("rdma"))
+                                         ? FLAGS_device_name
+                                         : std::string("");
+    ASSERT_EQ(py_client_->setup_real("localhost:17816", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024,
+                                     FLAGS_protocol, rdma_devices,
+                                     master_address_),
+              0);
+
+    const std::string key = "read_plan_borrowed_session";
+    std::string source = "borrowed-session-data";
+    std::string destination(source.size(), '?');
+    ASSERT_EQ(py_client_->put(key, source), 0);
+    ASSERT_EQ(py_client_->register_buffer(destination.data(),
+                                          destination.size()),
+              0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key})[0], 0);
+
+    std::vector<ReadLayout> layouts;
+    layouts.emplace_back(
+        std::vector<std::string>{key}, std::vector<size_t>{0}, true,
+        std::vector<std::vector<ReadComponent>>{{ReadComponent{
+            reinterpret_cast<size_t>(destination.data()), 0,
+            destination.size(), 0}}});
+    ReadPlan plan(py_client_, std::move(layouts), 1, false, false, true);
+    EXPECT_NO_THROW(plan.run());
+    EXPECT_EQ(destination, source);
+
+    // The caller-owned session survives the plan and can service another read.
+    std::fill(destination.begin(), destination.end(), '?');
+    auto result = py_client_->batch_get_into_multi_buffer_ranges(
+        {key}, {{destination.data()}}, {{destination.size()}}, {{0}});
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0], static_cast<int>(destination.size()));
+    EXPECT_EQ(destination, source);
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
 }
 
 // Issue #3658: read SSD-only keys through a separate TCP client.
@@ -1947,7 +3013,7 @@ TEST_F(RealClientTest, TestGetSessionRangesFromSsdOffload) {
     EXPECT_EQ(
         reader->batch_get_into_multi_buffer_ranges({keys[0]}, {{dst.data()}},
                                                    {{1}}, {{0}}),
-        (std::vector<int>{static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED))}));
+        (std::vector<int>{static_cast<int>(toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED))}));
     EXPECT_EQ(reader->batch_get_session_end(keys), 0);
     EXPECT_EQ(reader->batch_get_into_multi_buffer_ranges(
                   {keys[1]}, {{dst.data()}}, {{1}}, {{0}}),
@@ -2073,6 +3139,9 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
             keys, {{buf.data()}}, {{kPage}}, {{0}});
         ASSERT_EQ(ranges.size(), 1);
         EXPECT_EQ(ranges[0], kInvalidParams);
+        auto prefetch = py_client_->batch_get_session_prefetch(keys);
+        ASSERT_EQ(prefetch.size(), 1);
+        EXPECT_EQ(prefetch[0], kInvalidParams);
     }
 
     // --- Get: start on missing object ---
@@ -2104,6 +3173,30 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
         ASSERT_EQ(bad.size(), 1);
         EXPECT_EQ(bad[0], kInvalidParams);
         EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    }
+
+    // --- Get: session range path rejects unsupported replica types ---
+    {
+        const std::string key = "unsupported_local_disk_session";
+        Replica::Descriptor replica;
+        LocalDiskDescriptor local_disk;
+        local_disk.object_size = kObjectSize;
+        local_disk.transport_endpoint = "unused-test-endpoint";
+        replica.descriptor_variant = std::move(local_disk);
+        replica.status = ReplicaStatus::COMPLETE;
+        std::vector<Replica::Descriptor> replicas;
+        replicas.push_back(std::move(replica));
+        py_client_->get_sessions_.emplace(
+            key,
+            QueryResult(std::move(replicas), std::chrono::steady_clock::now() +
+                                                 std::chrono::minutes(1)));
+
+        const auto unsupported = py_client_->batch_get_into_multi_buffer_ranges(
+            {key}, {{buf.data()}}, {{kPage}}, {{0}});
+        ASSERT_EQ(unsupported.size(), 1);
+        EXPECT_EQ(unsupported[0],
+                  static_cast<int>(toInt(ErrorCode::INVALID_REPLICA)));
+        EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
     }
 
     ASSERT_EQ(py_client_->unregister_buffer(buf.data()), 0);
@@ -2348,8 +3441,64 @@ TEST_F(RealClientTest, TestPutSessionEndCompletesMemoryReplica) {
     ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
 }
 
+TEST_F(RealClientTest, SessionStartAndRefreshReportTheirLeaseStages) {
+    ASSERT_TRUE(master_.Start(
+        InProcMasterConfigBuilder().set_default_kv_lease_ttl(0).build()));
+    ASSERT_EQ(py_client_->setup_real("localhost:17838", "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024, "tcp",
+                                     "", master_.master_address()),
+              0);
+    const std::string key = "session_stage_expiry";
+    ASSERT_EQ(py_client_->put(key, std::string(128, 'S')), 0);
+    EXPECT_EQ(py_client_->batch_get_session_start({key}),
+              std::vector<int>{toInt(ErrorCode::SESSION_START_LEASE_EXPIRED)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+
+    auto query = py_client_->client_->Query(key);
+    ASSERT_TRUE(query);
+    py_client_->get_sessions_.emplace(key, *query);
+    EXPECT_EQ(py_client_->batch_get_session_refresh({key}),
+              std::vector<int>{
+                  toInt(ErrorCode::SESSION_REFRESH_QUERY_LEASE_EXPIRED)});
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+}
+
+TEST_F(RealClientTest, SessionMemoryCompletionStillExpiresAndRecordsFailure) {
+    ScopedEnvVar metrics("MC_STORE_CLIENT_METRIC", "1");
+    StartMasterAndSetupClient();
+    const std::string key = "session_memory_completion_expiry";
+    const std::string source(128, 'M');
+    std::string destination(source.size(), '\0');
+    ASSERT_EQ(py_client_->put(key, source), 0);
+    ASSERT_EQ(
+        py_client_->register_buffer(destination.data(), destination.size()), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
+    std::vector<int> results{0};
+    SessionRangeReadContext context;
+    context.record_access = true;
+    auto requests = py_client_->prepare_session_range_read_requests(
+        {key}, {{destination.data()}}, {{destination.size()}}, {{0}}, results,
+        context);
+    ASSERT_EQ(requests.size(), 1u);
+    requests[0].lease_deadline = std::chrono::steady_clock::now();
+    py_client_->execute_session_memory_range_reads(requests, results);
+    EXPECT_EQ(results, std::vector<int>{toInt(
+                           ErrorCode::SESSION_MEMORY_TRANSFER_LEASE_EXPIRED)});
+    EXPECT_EQ(destination, source);
+    EXPECT_TRUE(py_client_->get_sessions_.empty());
+    py_client_->record_session_range_accesses({key}, {{destination.data()}},
+                                              {{destination.size()}}, {{0}},
+                                              results, context);
+    ASSERT_EQ(py_client_->get_session_access_records_.count(key), 1u);
+    EXPECT_FALSE(py_client_->get_session_access_records_.at(key).success);
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(destination.data()), 0);
+}
+
 // Lease expire on get ranges must drop the cached get session.
 TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
     constexpr uint64_t kLeaseTtlMs = 50;
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
                                   .set_default_kv_lease_ttl(kLeaseTtlMs)
@@ -2367,7 +3516,8 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
         0);
 
     constexpr size_t kSize = 128;
-    const int kLeaseExpired = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
+    const int kLeaseExpired =
+        static_cast<int>(toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED));
     const int kInvalidParams =
         static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
 
@@ -2392,7 +3542,8 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
         keys, {{dst.data()}}, {{kSize}}, {{0}});
     ASSERT_EQ(expired.size(), 1);
     EXPECT_EQ(expired[0], kLeaseExpired)
-        << "get ranges after lease ttl should return LEASE_EXPIRED";
+        << "get ranges after lease ttl should return "
+           "SESSION_RANGE_LEASE_EXPIRED";
 
     // Session must have been erased: next ranges sees no session.
     auto again = py_client_->batch_get_into_multi_buffer_ranges(
@@ -2404,6 +3555,105 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
     // get_end is still safe (idempotent erase).
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
 
+    auto metrics = py_client_->client_->SerializeMetrics();
+    ASSERT_TRUE(metrics.has_value());
+    EXPECT_NE(metrics.value().find(
+                  "mooncake_direct_access_total{client_mode=\"real\",source="
+                  "\"memory\",result=\"failure\"}"),
+              std::string::npos)
+        << "the first range lease expiry must be counted as a direct access "
+           "failure";
+
+    ASSERT_EQ(py_client_->unregister_buffer(src.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(RealClientTest, TestGetSessionRefreshRenewsLease) {
+    constexpr uint64_t kLeaseTtlMs = 300;
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(kLeaseTtlMs)
+                                  .build()));
+    master_address_ = master_.master_address();
+
+    const std::string rdma_devices = (FLAGS_protocol == std::string("rdma"))
+                                         ? FLAGS_device_name
+                                         : std::string("");
+    ASSERT_EQ(
+        py_client_->setup_real("localhost:17820", "P2PHANDSHAKE",
+                               16 * 1024 * 1024, 16 * 1024 * 1024,
+                               FLAGS_protocol, rdma_devices, master_address_),
+        0);
+
+    constexpr size_t kSize = 128;
+    const int kInvalidParams =
+        static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+    std::string src(kSize, 'R');
+    std::string dst(kSize, '?');
+    ASSERT_EQ(py_client_->register_buffer(src.data(), src.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+
+    const std::vector<std::string> keys = {"refresh_get_session_key"};
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {kSize})[0], 0);
+    ASSERT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                  keys, {{src.data()}}, {{kSize}}, {{0}})[0],
+              static_cast<int>(kSize));
+    ASSERT_EQ(py_client_->batch_put_session_end(keys)[0], 0);
+    ASSERT_EQ(py_client_->batch_get_session_start(keys)[0], 0);
+    const auto original_session_start_returned =
+        std::chrono::steady_clock::now();
+    std::this_thread::sleep_until(
+        original_session_start_returned + std::chrono::milliseconds(200));
+    auto refresh_rcs = py_client_->batch_get_session_refresh(keys);
+    ASSERT_EQ(refresh_rcs.size(), 1u);
+    ASSERT_EQ(refresh_rcs[0], 0);
+    const auto refresh_completed = std::chrono::steady_clock::now();
+    ASSERT_LT(refresh_completed,
+              original_session_start_returned +
+                  std::chrono::milliseconds(kLeaseTtlMs));
+
+    // Read after the original lease deadline but within the renewed lease.
+    std::this_thread::sleep_until(
+        original_session_start_returned +
+        std::chrono::milliseconds(kLeaseTtlMs + 25));
+    EXPECT_GT(std::chrono::steady_clock::now(),
+              original_session_start_returned +
+                  std::chrono::milliseconds(kLeaseTtlMs));
+    auto get_rcs = py_client_->batch_get_into_multi_buffer_ranges(
+        keys, {{dst.data()}}, {{kSize}}, {{0}});
+    ASSERT_EQ(get_rcs.size(), 1u);
+    EXPECT_EQ(get_rcs[0], static_cast<int>(kSize));
+    EXPECT_EQ(dst, src);
+
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    EXPECT_EQ(py_client_->batch_get_session_refresh(keys)[0], kInvalidParams);
+    ASSERT_EQ(py_client_->unregister_buffer(src.data()), 0);
+    ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(RealClientTest, TestGetSessionDoesNotRecordWhenMetricsDisabled) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "0", 1);
+    StartMasterAndSetupClient();
+    ASSERT_FALSE(py_client_->client_->MetricsEnabled());
+
+    constexpr size_t kSize = 64;
+    std::string src(kSize, 'S');
+    std::string dst(kSize, 'D');
+    const std::vector<std::string> keys = {"disabled_direct_metrics"};
+    ASSERT_EQ(py_client_->register_buffer(src.data(), src.size()), 0);
+    ASSERT_EQ(py_client_->register_buffer(dst.data(), dst.size()), 0);
+    ASSERT_EQ(py_client_->batch_put_session_start(keys, {kSize})[0], 0);
+    ASSERT_EQ(py_client_->batch_put_from_multi_buffer_ranges(
+                  keys, {{src.data()}}, {{kSize}}, {{0}})[0],
+              static_cast<int>(kSize));
+    ASSERT_EQ(py_client_->batch_put_session_end(keys)[0], 0);
+    ASSERT_EQ(py_client_->batch_get_session_start(keys)[0], 0);
+    ASSERT_EQ(py_client_->batch_get_into_multi_buffer_ranges(
+                  keys, {{dst.data()}}, {{kSize}}, {{0}})[0],
+              static_cast<int>(kSize));
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    EXPECT_FALSE(py_client_->client_->SerializeMetrics().has_value());
+    EXPECT_EQ(dst, src);
     ASSERT_EQ(py_client_->unregister_buffer(src.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
 }
@@ -3276,6 +4526,104 @@ TEST_F(RealClientTest, BatchIsExistMixed) {
     EXPECT_EQ(results[3], 0) << "also_missing should not exist";
 }
 
+TEST_F(RealClientTest, BatchIsExistMemoryOnlyHasNoReadSideEffects) {
+    constexpr char kClientAddress[] = "localhost:17813";
+    ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder()
+                                  .set_default_kv_lease_ttl(60000)
+                                  .build()));
+    master_address_ = master_.master_address();
+    const std::string rdma_devices = FLAGS_protocol == "rdma"
+                                         ? FLAGS_device_name
+                                         : std::string("");
+    ASSERT_EQ(py_client_->setup_real(kClientAddress, "P2PHANDSHAKE",
+                                     16 * 1024 * 1024, 16 * 1024 * 1024,
+                                     FLAGS_protocol, rdma_devices,
+                                     master_address_),
+              0);
+    ASSERT_EQ(py_client_->set_dfs_access_policy(false, false), 0);
+
+    ReplicateConfig grouped_config;
+    grouped_config.replica_num = 1;
+    grouped_config.group_ids =
+        std::vector<std::string>{"pybind_batch_exist_group"};
+    const std::string first_key = "pybind_batch_exist_group_a";
+    const std::string second_key = "pybind_batch_exist_group_b";
+    const std::string data = "batch existence without a read lease";
+    ASSERT_EQ(py_client_->put(first_key, data, grouped_config), 0);
+    ASSERT_EQ(py_client_->put(second_key, data, grouped_config), 0);
+
+    auto& metrics = MasterMetricManager::instance();
+    const auto read_counter = [&](const std::string& name) -> int64_t {
+        const std::string serialized = metrics.serialize_metrics();
+        const std::string prefix = name + " ";
+        size_t line_start = 0;
+        while (line_start < serialized.size()) {
+            const size_t line_end = serialized.find('\n', line_start);
+            if (serialized.compare(line_start, prefix.size(), prefix) == 0) {
+                const size_t value_start = line_start + prefix.size();
+                return static_cast<int64_t>(std::stoll(serialized.substr(
+                    value_start, line_end == std::string::npos
+                                     ? std::string::npos
+                                     : line_end - value_start)));
+            }
+            if (line_end == std::string::npos) {
+                break;
+            }
+            line_start = line_end + 1;
+        }
+        ADD_FAILURE() << "missing metric " << name;
+        return int64_t{-1};
+    };
+    struct ReadMetrics {
+        int64_t memory_hits;
+        int64_t valid_gets;
+        int64_t total_gets;
+    };
+    const auto capture_metrics = [&]() {
+        return ReadMetrics{.memory_hits = read_counter("mem_cache_hit_nums_"),
+                           .valid_gets = read_counter("valid_get_nums_"),
+                           .total_gets = read_counter("total_get_nums_")};
+    };
+
+    const ReadMetrics before_exist = capture_metrics();
+    ASSERT_NE(before_exist.memory_hits, -1);
+    ASSERT_NE(before_exist.valid_gets, -1);
+    ASSERT_NE(before_exist.total_gets, -1);
+    const std::vector<std::string> keys = {first_key, "pybind_batch_missing",
+                                           second_key, first_key};
+    const auto results = py_client_->batchIsExist(keys);
+    ASSERT_EQ(results.size(), keys.size());
+    EXPECT_EQ(results[0], 1);
+    EXPECT_EQ(results[1], 0);
+    EXPECT_EQ(results[2], 1);
+    EXPECT_EQ(results[3], 1);
+    const ReadMetrics after_exist = capture_metrics();
+    EXPECT_EQ(after_exist.memory_hits, before_exist.memory_hits);
+    EXPECT_EQ(after_exist.valid_gets, before_exist.valid_gets);
+    EXPECT_EQ(after_exist.total_gets, before_exist.total_gets);
+
+    const auto cleared =
+        py_client_->batch_replica_clear({first_key, second_key}, kClientAddress);
+    EXPECT_EQ(cleared.size(), 2u)
+        << "memory-only existence must not lease either grouped object";
+
+    ReplicateConfig normal_config;
+    normal_config.replica_num = 1;
+    const std::string normal_key = "pybind_batch_exist_normal_get";
+    ASSERT_EQ(py_client_->put(normal_key, data, normal_config), 0);
+    const ReadMetrics before_read = capture_metrics();
+    const auto replicas = py_client_->get_replica_desc(normal_key);
+    ASSERT_EQ(replicas.size(), 1u);
+    ASSERT_TRUE(replicas.front().is_memory_replica());
+    const ReadMetrics after_read = capture_metrics();
+    EXPECT_EQ(after_read.memory_hits, before_read.memory_hits + 1);
+    EXPECT_EQ(after_read.valid_gets, before_read.valid_gets + 1);
+    EXPECT_EQ(after_read.total_gets, before_read.total_gets + 1);
+    EXPECT_TRUE(py_client_->batch_replica_clear({normal_key}, kClientAddress)
+                    .empty())
+        << "a normal replica-list read must continue granting a lease";
+}
+
 TEST_F(RealClientTest, ErrBatchIsExistBeforeSetup) {
     GLogMuter muter;
     std::vector<std::string> keys = {"k1", "k2"};
@@ -3475,6 +4823,65 @@ TEST_F(RealClientTest, PutBatchThenBatchGetBuffer) {
                   *expected[i])
             << "Data mismatch for key " << keys[i];
     }
+}
+
+TEST_F(RealClientTest, BatchGetBufferSupportsDuplicateKeys) {
+    StartMasterAndSetupClient();
+
+    const std::string key = "batch_get_duplicate_key";
+    const std::string value = "duplicate-key-value";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_EQ(py_client_->put(
+                  key, std::span<const char>(value.data(), value.size()),
+                  config),
+              0);
+
+    auto handles = py_client_->batch_get_buffer({key, key});
+    ASSERT_EQ(handles.size(), 2u);
+    ASSERT_NE(handles[0], nullptr);
+    ASSERT_NE(handles[1], nullptr);
+    EXPECT_NE(handles[0]->ptr(), handles[1]->ptr());
+    for (const auto &handle : handles) {
+        EXPECT_EQ(std::string(static_cast<const char *>(handle->ptr()),
+                              handle->size()),
+                  value);
+    }
+}
+
+TEST_F(RealClientTest, BatchGetIntoSupportsDuplicateKeys) {
+    StartMasterAndSetupClient();
+
+    const std::string key = "batch_get_into_duplicate_key";
+    const std::string value = "duplicate-key-into-value";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_EQ(py_client_->put(
+                  key, std::span<const char>(value.data(), value.size()),
+                  config),
+              0);
+
+    auto first_result =
+        py_client_->client_buffer_allocator_->allocate(value.size());
+    auto second_result =
+        py_client_->client_buffer_allocator_->allocate(value.size());
+    ASSERT_TRUE(first_result.has_value());
+    ASSERT_TRUE(second_result.has_value());
+    BufferHandle first = std::move(*first_result);
+    BufferHandle second = std::move(*second_result);
+    std::memset(first.ptr(), 0, first.size());
+    std::memset(second.ptr(), 0, second.size());
+
+    auto results = py_client_->batch_get_into(
+        {key, key}, {first.ptr(), second.ptr()}, {first.size(), second.size()});
+    ASSERT_EQ(results.size(), 2u);
+    EXPECT_EQ(results[0], static_cast<int64_t>(value.size()));
+    EXPECT_EQ(results[1], static_cast<int64_t>(value.size()));
+    EXPECT_EQ(std::string(static_cast<const char *>(first.ptr()), first.size()),
+              value);
+    EXPECT_EQ(
+        std::string(static_cast<const char *>(second.ptr()), second.size()),
+        value);
 }
 
 // ===================== HealthCheck Tests =====================

@@ -42,7 +42,9 @@ ClientMetric::ClientMetric(uint64_t interval_seconds,
     : transfer_metric(labels),
       master_client_metric(labels),
       transfer_operation_metric(labels),
+      direct_storage_metric(labels),
       ssd_metric(labels),
+      unified_buffer_metric(labels),
       dfs_metric(labels),
 #ifdef USE_NOF
       nof_metric(labels),
@@ -98,7 +100,9 @@ void ClientMetric::serialize(std::string& str) {
         master_client_metric.serialize(str);
     }
     transfer_operation_metric.serialize(str);
+    direct_storage_metric.serialize(str);
     ssd_metric.serialize(str);
+    unified_buffer_metric.serialize(str);
     dfs_metric.serialize(str);
 #ifdef USE_NOF
     nof_metric.serialize(str);

@@ -4139,8 +4139,10 @@ TEST_F(MasterServiceHATest,
     segment.locality = SegmentLocality{.numa_node = 1, .hca_names = {"mlx5_0"}};
     ASSERT_TRUE(service.ReMountSegment({segment}, owner));
     ASSERT_TRUE(service.ReMountSegment({segment}, owner));
+    // MountSegment already counted this memory-providing client. Remount
+    // republishes readiness without double counting, so the gauge stays put.
     EXPECT_EQ(MasterMetricManager::instance().get_active_clients(),
-              active_before + 1);
+              active_before);
     EXPECT_EQ(service.Ping(owner)->client_status, ClientStatus::OK);
     Segment authoritative;
     auto access =

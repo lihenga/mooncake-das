@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -13,8 +14,10 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <vector>
 
 #include "common/client_buffer_allocation.h"
@@ -37,6 +40,44 @@
 
 namespace mooncake {
 
+struct SessionRangeReadRequest {
+    std::string key;
+    size_t original_idx;
+    Replica::Descriptor replica;
+    QueryResult query_result;
+    std::vector<void *> buffers;
+    std::vector<size_t> sizes;
+    std::vector<size_t> src_offsets;
+    std::chrono::steady_clock::time_point lease_deadline;
+    size_t transferred_bytes{0};
+};
+
+using NonMemReadEntry = SessionRangeReadRequest;
+
+// Full-object pinned buffer populated only by waiting-queue prefetch.
+struct PrefetchedSessionBuffer {
+    std::shared_ptr<BufferHandle> buffer_handle;
+    uint64_t total_size;  // object size in bytes
+};
+
+struct SessionRangeReadPlan {
+    std::vector<SessionRangeReadRequest> memory_requests;
+    std::vector<SessionRangeReadRequest> dfs_requests;
+    std::vector<SessionRangeReadRequest> local_disk_requests;
+    std::vector<SessionRangeReadRequest> disk_requests;
+};
+
+struct SessionRangeReadContext {
+    bool record_access{false};
+    uint64_t trace_id{0};
+    size_t cache_evicted_count{0};
+    std::vector<std::string> access_sources;
+    std::chrono::steady_clock::time_point timing_start;
+    std::chrono::steady_clock::time_point cache_gc_done;
+    std::chrono::steady_clock::time_point memory_done;
+    std::chrono::steady_clock::time_point access_done;
+};
+
 class RealClient;
 
 namespace test {
@@ -53,6 +94,9 @@ class ResourceTracker {
    public:
     // Get the singleton instance
     static ResourceTracker &getInstance();
+
+    // Call before getInstance() when the executable owns shutdown signals.
+    static void DisableSignalHandling();
 
     // Register a DistributedObjectStore instance for cleanup
     void registerInstance(const std::shared_ptr<PyClient> &instance);
@@ -88,6 +132,7 @@ class ResourceTracker {
 
 class RealClient : public PyClient {
    public:
+   public:
     RealClient();
     ~RealClient();
 
@@ -107,7 +152,9 @@ class RealClient : public PyClient {
         const std::string &ssd_offload_path = "",
         const std::string &tenant_id = "default",
         bool enable_client_http_server = false,
-        int client_http_port = DEFAULT_CLIENT_HTTP_PORT);
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_dfs_prefetch = true,
+        bool enable_embedded_master = false) override;
 
     int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                     const std::string &server_address,
@@ -279,6 +326,39 @@ class RealClient : public PyClient {
     std::vector<int> batch_get_session_start(
         const std::vector<std::string> &keys) override;
 
+    std::vector<int> batch_get_session_refresh(
+        const std::vector<std::string> &keys) override;
+
+    GetSessionStartResult
+    batch_get_session_start_with_sources(
+        const std::vector<std::string> &keys) override;
+
+    bool all_get_sessions_memory(
+        const std::vector<std::string> &keys) const override;
+
+    // Synchronously populate the prefetch buffer for DFS-backed active get
+    // sessions. A successful DFS status means the complete buffered bytes
+    // still belong to a live session with a compatible selected replica when
+    // this call returns. Non-DFS entries remain for the ordinary range-get.
+    std::vector<int> batch_get_session_prefetch(
+        const std::vector<std::string> &keys) override;
+
+    // Whether waiting-queue DFS prefetch has a staging arena. Callers should
+    // not submit prefetches when this is false: every DFS staging allocation
+    // would fail.
+    void SetDfsReadChunkSize(size_t chunk_size);
+    bool dfs_prefetch_arena_available() const override;
+
+    // Startup-only. The caller must serialize this with request/session
+    // creation and call it before request traffic begins. Returns false if a
+    // session or a borrowed arena region is still active.
+    bool disable_dfs_prefetch() override;
+
+    // "ready" or the reason the prefetch arena is unavailable.
+    std::string dfs_prefetch_arena_status() const override;
+
+    void record_prefetched_tokens(uint64_t tokens) override;
+
     std::vector<int> batch_get_into_multi_buffer_ranges(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> &all_buffers,
@@ -286,6 +366,51 @@ class RealClient : public PyClient {
         const std::vector<std::vector<size_t>> &all_src_offsets) override;
 
     int batch_get_session_end(const std::vector<std::string> &keys) override;
+
+    bool validate_session_range_batch_arguments(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets) const;
+
+    std::vector<SessionRangeReadRequest> prepare_session_range_read_requests(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets,
+        std::vector<int> &results, SessionRangeReadContext &context);
+
+    SessionRangeReadPlan classify_session_range_read_requests(
+        std::vector<SessionRangeReadRequest> requests,
+        std::vector<int> &results) const;
+
+    void execute_session_memory_range_reads(
+        const std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results);
+
+    void process_session_disk_dfs_reads(std::vector<NonMemReadEntry *> &entries,
+                                        std::vector<int> &results,
+                                        uint64_t trace_id,
+                                        bool prefetch_only = false);
+
+    void execute_session_dfs_range_reads(
+        std::vector<SessionRangeReadRequest> &requests,
+        std::vector<int> &results, uint64_t trace_id,
+        bool prefetch_only = false);
+
+    void record_session_range_accesses(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<void *>> &all_buffers,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        const std::vector<std::vector<size_t>> &all_src_offsets,
+        const std::vector<int> &results,
+        const SessionRangeReadContext &context);
+
+    void trace_session_range_reads(
+        const std::vector<std::string> &keys,
+        const std::vector<std::vector<size_t>> &all_sizes,
+        size_t memory_read_count, size_t dfs_read_count,
+        const SessionRangeReadContext &context) const;
 
     std::vector<int> batch_put_session_start(
         const std::vector<std::string> &keys, const std::vector<size_t> &sizes,
@@ -385,6 +510,14 @@ class RealClient : public PyClient {
         std::function<tl::expected<void, ErrorCode>(void *)> hook);
 
     int health_check() override;
+    std::optional<std::string> get_client_metrics() override;
+    int probe_dfs_read() override;
+    int probe_dfs_write() override;
+    async_simple::coro::Lazy<int> probe_dfs_read_rpc();
+    async_simple::coro::Lazy<int> probe_dfs_write_rpc();
+    std::vector<int> probe_dfs_health() override;
+    int set_dfs_access_policy(bool allow_read, bool allow_write) override;
+    int set_service_endpoint(const std::string& endpoint) override;
 
     /**
      * @brief Check if an object exists
@@ -691,6 +824,7 @@ class RealClient : public PyClient {
         const std::string &tenant_id = "default",
         bool enable_client_http_server = false,
         int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_dfs_prefetch = true,
         bool enable_embedded_master = false);
 
     // Overload that accepts a configuration dictionary
@@ -1237,8 +1371,8 @@ class RealClient : public PyClient {
     std::optional<WritableBufferRegion> local_buffer_region_;
 
     // KV transfer sessions (process-local; not shared with DummyClient).
-    // get_sessions_ stores a FilterQueryResult'd QueryResult (single complete
-    // supported replica + lease); ranges only compare lease locally (no
+    // get_sessions_ stores the selected medium and lease. Memory affinity
+    // retains complete candidates; ranges compare the lease locally (no
     // Master). MEMORY uses BatchTransferReadRanges; DFS reads through
     // request-scoped staging; LOCAL_DISK restores on the owner then
     // BatchTransferReadOffloadRanges; DISK BatchGets into a temp buffer then
@@ -1255,8 +1389,32 @@ class RealClient : public PyClient {
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
+    struct GetSessionAccessRecord {
+        std::string source;
+        bool success{true};
+        uint64_t bytes{0};
+        std::set<std::pair<uint64_t, uint64_t>> ranges;
+    };
+    // One record per key/session. Bytes are accumulated across all range
+    // calls (including every layer) and emitted when the session ends.
+    std::unordered_map<std::string, GetSessionAccessRecord>
+        get_session_access_records_;
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
 
+    // Per-key full-object buffers populated only by waiting-queue prefetch.
+    // Consumed by the admitted request's DFS range-get and released at the
+    // get session's end.
+    std::unordered_map<std::string, PrefetchedSessionBuffer>
+        get_session_prefetch_cache_;
+    std::atomic<bool> prefetch_arena_available_{false};
+    size_t dfs_read_chunk_size_ = size_t{1} << 30;
+    class DfsH2dStreamPool;
+    class DfsAsyncScatterContext;
+    mutable std::shared_mutex dfs_read_lifecycle_mutex_;
+    bool dfs_read_shutting_down_ = false;
+    std::shared_ptr<BufferHandle> AllocatePrefetchArenaRegion(size_t size,
+                                                              size_t alignment);
+    std::unique_ptr<DfsH2dStreamPool> dfs_h2d_stream_pool_;
     void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
                                const std::vector<std::string> &keys);
 
@@ -1339,6 +1497,10 @@ class RealClient : public PyClient {
     std::unique_ptr<coro_http::coro_http_server> http_server_;
     int start_http_server(int port);
     void stop_http_server();
+    void handle_get_logging(coro_http::coro_http_request& req,
+                            coro_http::coro_http_response& resp);
+    void handle_update_logging(coro_http::coro_http_request& req,
+                               coro_http::coro_http_response& resp);
 
     void handle_ipc_shm_register(UdsConnection &connection);
     void handle_ipc_shm_fd_request(UdsConnection &connection);
@@ -1348,71 +1510,24 @@ class RealClient : public PyClient {
         size_t local_buffer_size);
 
    private:
+    // Called while session_mutex_ is held; detached owners stay in the caller.
+    void CollectOrphanedDfsPrefetchBuffers(
+        bool prefetch_cache_enabled, SessionRangeReadContext &context,
+        std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers);
+    void DetachDfsPrefetchBuffers(
+        std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers);
+    std::vector<std::vector<SessionRangeReadRequest *>> PlanDfsReadChunks(
+        const std::vector<SessionRangeReadRequest *> &entries,
+        size_t chunk_limit_bytes, size_t &request_planned_bytes);
+    ErrorCode execute_session_dfs_range_reads_batch(
+        std::vector<SessionRangeReadRequest *> &entries,
+        std::vector<int> &results, uint64_t trace_id, bool prefetch_only,
+        size_t chunk_index, size_t chunk_count, size_t chunk_limit_bytes,
+        size_t request_planned_bytes);
     tl::expected<std::string, ErrorCode> StartEmbeddedMaster(
         bool enable_ssd_offload);
 
     std::unique_ptr<class EmbeddedMaster> embedded_master_;
-
-    struct SessionRangeReadRequest {
-        std::string object_key;
-        size_t result_index;
-        Replica::Descriptor selected_replica;
-        QueryResult cached_query_result;
-        std::vector<void *> destination_buffers;
-        std::vector<size_t> range_sizes;
-        std::vector<size_t> source_offsets;
-        size_t transferred_bytes;
-        std::chrono::steady_clock::time_point lease_deadline;
-    };
-
-    struct SessionRangeReadPlan {
-        std::vector<SessionRangeReadRequest> memory_requests;
-        std::vector<SessionRangeReadRequest> dfs_requests;
-        std::vector<SessionRangeReadRequest> local_disk_requests;
-        std::vector<SessionRangeReadRequest> disk_requests;
-    };
-
-    struct DfsSessionStagingArena {
-        std::shared_ptr<BufferHandle> staging_buffer;
-        std::unordered_map<std::string, size_t> object_offsets;
-        std::vector<std::string> object_keys;
-        std::vector<QueryResult> cached_query_results;
-        std::unordered_map<std::string, std::vector<Slice>> object_slices;
-        std::unordered_map<std::string, uint64_t> window_offsets;
-        std::unordered_map<std::string, uint64_t> window_lengths;
-    };
-
-    bool validate_session_range_batch_arguments(
-        const std::vector<std::string> &keys,
-        const std::vector<std::vector<void *>> &all_buffers,
-        const std::vector<std::vector<size_t>> &all_sizes,
-        const std::vector<std::vector<size_t>> &all_src_offsets) const;
-
-    std::vector<SessionRangeReadRequest> prepare_session_range_read_requests(
-        const std::vector<std::string> &keys,
-        const std::vector<std::vector<void *>> &all_buffers,
-        const std::vector<std::vector<size_t>> &all_sizes,
-        const std::vector<std::vector<size_t>> &all_src_offsets,
-        std::vector<int> &results);
-
-    SessionRangeReadPlan classify_session_range_read_requests(
-        std::vector<SessionRangeReadRequest> requests,
-        std::vector<int> &results);
-
-    void execute_session_memory_range_reads(
-        const std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results);
-
-    DfsSessionStagingArena build_dfs_session_staging_arena(
-        const std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results);
-
-    bool session_range_requests_target_device(
-        const std::vector<SessionRangeReadRequest> &requests) const;
-
-    void execute_session_dfs_range_reads(
-        const std::vector<SessionRangeReadRequest> &requests,
-        std::vector<int> &results);
 
     void execute_session_local_disk_range_reads(
         const std::vector<SessionRangeReadRequest> &requests,
@@ -1451,7 +1566,7 @@ class RealClient : public PyClient {
         bool enable_ssd_offload, bool start_offload_rpc_server,
         const std::string &ssd_offload_path, const std::string &tenant_id,
         bool enable_client_http_server, int client_http_port,
-        bool enable_embedded_master);
+        bool enable_dfs_prefetch, bool enable_embedded_master);
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;

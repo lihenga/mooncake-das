@@ -1,14 +1,22 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
@@ -16,31 +24,124 @@
 #include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/fs_adapter.h"
 #include "storage/distributed/dfs_allocator_interface.h"
+#include "types.h"
 
 namespace mooncake {
 
 struct DistributedStorageConfig;
+namespace test {
+class ImmutableBucketAllocatorTestPeer;
+}
 
-enum class BucketEntryState : int32_t {
-    PENDING = 0,    // Reserved while the client write is in progress.
-    COMMITTED = 1,  // Finalized and eligible for whole-bucket eviction.
-    TOMBSTONE = 2,  // Released without making its append range reusable.
-};
+/**
+ * @brief Persisted state of one entry inside a bucket.
+ *
+ * `entry_offset` is both the aligned start of the entry and the value offset;
 
-enum class BucketLifecycle : int32_t {
-    ACTIVE = 0,    // Current append target.
-    SEALED = 1,    // Closed to appends and eligible for LRU selection.
-    FROZEN = 2,    // Reserved by the validation phase of eviction.
-    EVICTING = 3,  // Being deleted or waiting for deletion retry.
-    RETIRED = 4,   // Deleted and ready to leave runtime state.
+ * * the data file stores no key header.
+ */
+struct PersistedBucketEntry {
+    std::string key;
+    uint64_t entry_offset = 0;
+    uint64_t key_size = 0;
+    uint64_t value_size = 0;
+    uint64_t reserved_size = 0;
+    uint64_t generation = 0;
+    // 0 = PENDING (space reserved, data not known to be durable)
+    // 1 = COMMITTED (data fully written; safe to recover)
+    // 2 = TOMBSTONE (freed/removed; must not be revived on restart)
+    int32_t state = 0;
+    YLT_REFL(PersistedBucketEntry, key, entry_offset, key_size, value_size,
+             reserved_size, generation, state);
 };
 
 /**
- * Runtime-only append allocator for immutable DFS bucket files.
+ * @brief On-disk `.meta` snapshot of one bucket.
  *
- * No allocator metadata is persisted. Init therefore rejects a DFS root that
- * already contains a bucket data or metadata file instead of guessing whether
- * it belongs to this process. MarkCommitted records only runtime state.
+ * A CRC-32C over the serialized payload (with `checksum` zeroed) detects torn
+ * or corrupt metadata; `version` rejects formats this build cannot parse.
+ *
+ * There is exactly one `.meta` file per bucket, holding the bucket's full state
+ * at the moment it was written. It is written when the bucket stops being the
+ * active one (it is sealed) and rewritten only when the sealed bucket's state
+ * changed afterwards, never once per key.
+ */
+struct PersistedBucketMetadata {
+    uint32_t version = 0;
+    uint32_t checksum = 0;
+    int64_t bucket_id = 0;
+    uint64_t capacity = 0;
+    uint64_t alignment = 0;
+    uint64_t append_offset = 0;
+    // Legacy marker: new writes leave this false, but recovery still discards
+    // buckets marked for eviction by older versions.
+    bool evicting = false;
+    std::vector<PersistedBucketEntry> entries;
+    YLT_REFL(PersistedBucketMetadata, version, checksum, bucket_id, capacity,
+             alignment, append_offset, evicting, entries);
+};
+
+// Bump when the layout of PersistedBucketMetadata changes incompatibly.
+// Version 5 removes the bucket-level identity counter and describes data files
+// whose entries contain only object bytes followed by padding. Older versions
+// are rejected.
+inline constexpr uint32_t kBucketMetadataVersion = 5;
+
+enum class BucketEntryState : int32_t {
+    PENDING = 0,
+    COMMITTED = 1,
+    TOMBSTONE = 2,
+};
+
+/**
+ * @brief Append-only, bucket-based DFS space allocator.
+ *
+ * Space is handed out by appending into the currently active bucket file. Each
+ * bucket has a fixed capacity; when a request no longer fits, a new bucket is
+ * created. Buckets carry persisted metadata so committed entries can be
+ * recovered after a master restart, and eviction works at whole-bucket
+ * granularity through a two-phase protocol driven by the master.
+ *
+ * Metadata durability
+ * -------------------
+ * Each bucket owns exactly two files:
+ *
+ *   bucket_NNNNNN.data     preallocated data file
+ *   bucket_NNNNNN.meta     the bucket's single full metadata snapshot
+ *
+ * The active bucket keeps its metadata in memory only. The `.meta` file is
+ * written when the bucket is sealed, i.e. when allocation moves on to a new
+ * bucket, and rewritten afterwards only if the sealed bucket's state changed
+ * (a tail reservation committing, or an entry being freed). Rewrites happen in
+ * place: the hot path never writes metadata, never renames and never appends to
+ * a log, so storing a key costs no metadata I/O at all.
+ *
+ * `FlushDirtyMetadata()` performs the deferred writes for every bucket marked
+ * dirty. It runs on the master's DFS maintenance tick and at shutdown.
+ * Preparing and committing eviction do not persist a marker or flush metadata.
+ * If deletion is interrupted and both files survive, recovery may restore the
+ * cached entries; they can be evicted again after restart.
+ *
+ * The accepted failure mode: if the master dies before a bucket is sealed, that
+ * bucket has no `.meta` file and recovery deletes its `.data` file, so at most
+ * the newest bucket's contents are lost. Because an in-place rewrite that is
+ * torn destroys both the old and the new content, a crash during a rewrite has
+ * the same effect for that one bucket.
+ *
+ * Lock ownership
+ * --------------
+ * `mutex_` guards every mutable allocator member: `buckets_`, `key_index_`,
+ * `active_bucket_id_`, `next_bucket_id_`, `lru_list_`/`lru_index_` and the
+ * eviction bookkeeping. Bucket state lives behind shared_ptr and is only
+ * mutated while `mutex_` is held, so no per-bucket mutex is needed.
+ *
+ * Slow DFS I/O (preallocation, metadata writes, deletes) is always performed
+ * with `mutex_` released: the caller snapshots the state it needs under the
+ * lock, does the I/O, then reacquires the lock and re-validates the captured
+ *
+ * BucketState object identity before publishing the result. No RPC, callback
+ * or
+ * filesystem call ever happens while `mutex_` is held.
  */
 class ImmutableBucketAllocator final : public DfsAllocatorInterface {
    public:
@@ -48,46 +149,115 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
     ~ImmutableBucketAllocator() override;
 
     ImmutableBucketAllocator(const ImmutableBucketAllocator&) = delete;
-    ImmutableBucketAllocator& operator=(const ImmutableBucketAllocator&) =
-        delete;
+    ImmutableBucketAllocator& operator=(const ImmutableBucketAllocator&) = delete;
 
     DfsAllocatorType Type() const override { return DfsAllocatorType::BUCKET; }
+
     tl::expected<void, ErrorCode> Init(
         const DistributedStorageConfig& config) override;
+
+    // Stop this allocator after the configured DFS root was replaced and
+    // return a fresh, uninitialized allocator whose bucket ids and entry
+    // generations continue this allocator's sequence. The retired allocator
+    // performs no filesystem cleanup: paths in the replacement root may
+    // already belong to the new storage generation.
+    //
+    // The caller must stop publishing new DFS allocations before calling this
+    // method. Other operations may still hold a borrowed pointer to this
+    // allocator; bucket contents are detached under the allocator locks while
+    // the stopped state and in-flight bookkeeping remain latched until those
+    // operations drain. The caller keeps the retired object alive meanwhile.
+    std::unique_ptr<ImmutableBucketAllocator>
+    RetireAndCreateReplacementAllocator();
+
     bool IsInitialized() const override {
         return initialized_.load(std::memory_order_acquire);
     }
 
     tl::expected<DistributedFSDescriptor, ErrorCode> Allocate(
         const std::string& key, uint64_t size) override;
+
     std::vector<BatchAllocateResult> BatchAllocate(
         const std::vector<BatchAllocateRequest>& requests) override;
+
     void Free(const std::string& key,
               const DistributedFSDescriptor& descriptor) override;
+
     void UpdateAccess(const std::string& key,
                       const DistributedFSDescriptor& descriptor) override;
 
     bool IsEvictionEnabled() const override { return eviction_enabled_; }
+
     std::chrono::seconds GetEvictionCheckInterval() const override {
         return eviction_check_interval_;
     }
-    uint64_t GetUsedBytes() const override;
+
     uint64_t GetTotalCapacity() const override;
+
+    uint64_t GetUsedBytes() const override;
+
     uint64_t GetFileCount() const override;
 
+    /**
+     * @brief Dynamically change the maximum number of buckets at runtime.
+     *
+     * A value of 0 means unlimited. The new limit takes effect on the next
+     * allocation: no new bucket is created once the count is reached. It does
+     * not force eviction of already-existing buckets, so it can be set below
+     * the current bucket count without immediate effect.
+     *
+     * @return the previous value of max_bucket_count_.
+     */
+    int64_t SetMaxBucketCount(int64_t new_max_bucket_count);
+
+    /**
+     * @brief Mark a reservation as durable so restart recovery may revive it.
+     *
+     * Called by the master once the client reports the DFS data write finished
+     * (PutEnd). A mismatching descriptor or generation is ignored, so a late
+     * completion from a superseded operation cannot commit the allocation that
+     * replaced it.
+     *
+     * @return true when the entry is COMMITTED and that fact is durable.
+     */
     bool MarkCommitted(const std::string& key,
                        const DistributedFSDescriptor& descriptor);
 
+    /**
+     * @brief All committed entries recovered from disk at Init() time.
+     *
+     * The master re-registers these as COMPLETE DFS replicas so recovered
+     * objects are queryable and readable, then clears the list.
+     */
+    struct RecoveredReplica {
+        std::string key;
+        DistributedFSDescriptor descriptor;
+    };
+    std::vector<RecoveredReplica> TakeRecoveredReplicas();
+
+    /**
+     * @brief Bucket-granular eviction transaction.
+     *
+     * Prepare() freezes one non-active bucket and lists its live entries. The
+     * master validates every candidate without mutating metadata; only if all
+     * are acceptable does it Commit(), which removes the replicas and then
+     * deletes the bucket files. Any rejection leads to Abort(), which restores
+     * the bucket untouched.
+     *
+     * Move-only, and Commit/Abort are each idempotent: whichever runs first
+     * wins and the destructor aborts an unresolved transaction.
+     */
     class PendingEviction {
        public:
         PendingEviction() = default;
         ~PendingEviction();
+
         PendingEviction(const PendingEviction&) = delete;
         PendingEviction& operator=(const PendingEviction&) = delete;
         PendingEviction(PendingEviction&& other) noexcept;
         PendingEviction& operator=(PendingEviction&& other) noexcept;
 
-        bool Empty() const { return owner_ == nullptr; }
+        bool Empty() const { return candidates_.empty(); }
         int64_t bucket_id() const { return bucket_id_; }
         const std::vector<EvictionCandidate>& Candidates() const {
             return candidates_;
@@ -95,107 +265,399 @@ class ImmutableBucketAllocator final : public DfsAllocatorInterface {
 
        private:
         friend class ImmutableBucketAllocator;
+
         ImmutableBucketAllocator* owner_ = nullptr;
         int64_t bucket_id_ = -1;
-        std::shared_ptr<void> identity_;
+        bool invalidation_ = false;
+        bool force_one_ = false;
+        // Keeps the exact BucketState captured by PrepareEviction alive. The
+        // allocator compares pointer identity before Commit/Abort can act.
+        std::shared_ptr<void> bucket_identity_;
         std::vector<EvictionCandidate> candidates_;
     };
+
+    /**
+     * @brief Freeze an eligible bucket and return its live entries.
+     *
+     * Watermark eviction selects the coldest eligible bucket. The dedicated
+     * low-utilization entry point restricts selection to sparse buckets.
+     * Returns an empty transaction when nothing can be evicted.
+     */
+    PendingEviction PrepareEviction();
+
+    /**
+     * @brief Prepare one cold bucket regardless of byte watermarks.
+     *
+     * Used only after allocation reports that the bucket-count limit has been
+     * reached. It allows the master to reclaim one bucket and retry without
+     * turning low-utilization bucket tails into a permanent allocation
+     * deadlock.
+     */
+    PendingEviction PrepareEvictionForAllocationFailure();
+
+    /**
+     * @brief Freeze one non-active bucket whose live utilization is below the
+     * supplied threshold.
+     *
+     * The caller must still validate the returned candidates with the master
+     * before committing the eviction.
+     */
+    PendingEviction PrepareEvictionForLowUtilization(double threshold);
+
+    /**
+     * @brief Freeze one specific bucket after its data file is confirmed missing.
+     */
+    PendingEviction PrepareInvalidation(int64_t bucket_id);
+
+    bool HasBucket(int64_t bucket_id) const;
+    bool IsBucketEvicting(int64_t bucket_id) const;
+
+    /**
+     * @brief Check whether the bucket data file exists on the master's DFS.
+     *
+     * The error result is preserved so callers can ask the client to retry
+     * instead of treating an inconclusive check as a missing file.
+     */
+    tl::expected<bool, ErrorCode> IsBucketDataFilePresent(
+        int64_t bucket_id) const;
 
     class EvictedBucket {
        public:
         EvictedBucket() = default;
         EvictedBucket(const EvictedBucket&) = delete;
         EvictedBucket& operator=(const EvictedBucket&) = delete;
-        EvictedBucket(EvictedBucket&& other) noexcept;
-        EvictedBucket& operator=(EvictedBucket&& other) noexcept;
-
-        bool Empty() const { return bucket_id_ < 0; }
-        int64_t bucket_id() const { return bucket_id_; }
+        EvictedBucket(EvictedBucket&&) = default;
+        EvictedBucket& operator=(EvictedBucket&&) = default;
 
        private:
         friend class ImmutableBucketAllocator;
+        friend class test::ImmutableBucketAllocatorTestPeer;
         int64_t bucket_id_ = -1;
         std::shared_ptr<void> identity_;
     };
 
-    PendingEviction PrepareEviction();
-    PendingEviction PrepareEvictionForAllocationFailure();
-    // Callers coordinating external metadata validate it before committing
-    // the allocator state, drop the bucket's replicas from it after, and
-    // delete the file only once no metadata refers to it and no reader may
-    // still use one of them (see DeferDeletion).
+    // Logical commit does no I/O and keeps the quota reserved. The caller then
+    // removes matching replicas and transfers the token to deletion or
+    // deferral.
     tl::expected<EvictedBucket, ErrorCode> CommitEvictionLogical(
         PendingEviction&& pending);
     tl::expected<void, ErrorCode> DeleteEvictedBucket(EvictedBucket&& bucket);
-    // Keeps the bucket's file, and its capacity, until `not_before`, for
-    // readers that may still use one of its replicas. RetryFailedEvictions
-    // deletes it from then on.
+    tl::expected<void, ErrorCode> EnqueueDeleteEvictedBucket(
+        EvictedBucket&& bucket);
+    bool WaitForAnyAsyncDeleteCompletion(std::chrono::milliseconds timeout);
     void DeferDeletion(EvictedBucket&& bucket,
                        std::chrono::system_clock::time_point not_before);
-    void AbortEviction(PendingEviction&& pending);
-    // Deletes the evicted buckets still waiting for it: those whose deletion
-    // failed, and deferred ones whose time has come.
     size_t RetryFailedEvictions();
 
+    // Convenience for callers with no external metadata or outstanding leases.
+    // Returns true only after physical deletion releases the quota.
+    bool CommitEviction(PendingEviction&& pending);
+
+    /**
+     * @brief Reject the eviction and return the bucket to service unchanged.
+     *
+     * Used when the master declined the candidates. The bucket goes back at the
+     * warm end of the LRU so the next round can reach a different candidate
+     * instead of re-offering this one forever.
+     */
+    void AbortEviction(PendingEviction&& pending);
+
+    /**
+     * @brief Write the `.meta` file of every bucket whose state is dirty.
+     *
+     * The hot paths - BatchAllocate, MarkCommitted, Free - only update memory
+     * and mark the bucket dirty, because the master calls `Free()` while
+     * holding a metadata shard lock and DFS I/O must never happen under that
+     * lock. This method performs the deferred writes, so it must be called with
+     * no master lock held: the master's DFS maintenance tick drives it, and the
+     * destructor runs it once more so a clean shutdown leaves no unwritten
+     * metadata.
+     *
+     * @return the number of buckets whose metadata was made durable.
+     */
+    size_t FlushDirtyMetadata();
+
+    /**
+     * @brief Number of buckets currently tracked (test/metrics helper).
+     */
     size_t GetBucketCount() const;
+
+    struct BucketIdSnapshot {
+        uint64_t version = 0;
+        std::vector<int64_t> bucket_ids;
+    };
+    std::shared_ptr<const BucketIdSnapshot> GetBucketIdSnapshot() const;
+
+    /**
+     * @brief Stop tracking a bucket whose data file is already missing, but
+     * only if it still has no live allocations.
+     *
+     * @return True when the bucket was empty and removed, or was already no
+     * longer tracked. False when it currently contains live data.
+     */
+    bool DiscardMissingBucketIfEmpty(int64_t bucket_id);
+
+    /**
+     * @brief Bucket id an existing key currently lives in, if any.
+     */
     std::optional<int64_t> GetBucketIdForKey(const std::string& key) const;
+
+    // Test-only synchronization point for exercising retirement while a
+    // synchronous bucket creation is outside mutex_. Install before starting
+    // the allocating thread and do not replace it concurrently.
+    void SetBeforeBucketPreallocateHookForTesting(std::function<void()> hook) {
+        before_bucket_preallocate_hook_for_testing_ = std::move(hook);
+    }
+
     static std::string FormatBucketId(int64_t bucket_id);
 
    private:
     friend class PendingEviction;
+    friend class test::ImmutableBucketAllocatorTestPeer;
+
+    void PublishBucketIdSnapshotLocked();
+
+    // Shared implementation for watermark-driven and allocation-failure-driven
+    // eviction. The latter bypasses only the watermark gate and still observes
+    // active/frozen state plus the master's full validation protocol.
+    PendingEviction PrepareEvictionInternal(
+        bool force_one, double low_utilization_threshold = -1.0);
+    PendingEviction PrepareInvalidationInternal(int64_t bucket_id);
+    bool DeleteFailureBacklogFullLocked(bool force_one = false) const;
+
+    // Shared implementation of AbortEviction. `demote` distinguishes an
+    // explicit master rejection (return the bucket at the warm end so the scan
+    // can move on) from a transaction dropped without a verdict by the
+    // destructor or move assignment (restore its cold position).
+    void AbortEviction(PendingEviction&& pending, bool demote);
 
     struct BucketEntry {
-        BucketEntryLayout layout;
+        uint64_t entry_offset = 0;
+        uint64_t key_size = 0;
+        uint64_t value_size = 0;
+        uint64_t reserved_size = 0;
+        uint64_t generation = 0;
         BucketEntryState state = BucketEntryState::PENDING;
     };
 
     struct BucketState {
-        int64_t id = -1;
+        int64_t bucket_id = 0;
         uint64_t capacity = 0;
         uint64_t append_offset = 0;
+        // Bytes reserved by entries that are still live (PENDING or
+        // COMMITTED). A failed PutStart must Free() its PENDING entry before
+        // this value can represent reclaimable live capacity.
+        uint64_t live_bytes = 0;
         uint64_t pending_entries = 0;
-        BucketLifecycle lifecycle = BucketLifecycle::ACTIVE;
+        int64_t last_access_ns = 0;
+        // Set between PrepareEviction and Commit/Abort. A frozen bucket
+        // accepts no new allocations and cannot be selected again.
+        bool frozen = false;
+        // Logical eviction is irreversible; keep this state in buckets_ until
+        // both files are deleted. An unset deadline awaits the master's
+        // verdict.
+        bool evicting = false;
+        bool delete_in_flight = false;
+        std::optional<std::chrono::system_clock::time_point> delete_after;
+        std::chrono::steady_clock::time_point delete_retry_after{};
+        uint8_t delete_failures = 0;
+        // A ready bucket owns a fully preallocated data file but has never
+        // accepted an allocation. Ready buckets are absent from the LRU.
+        bool ready = false;
+        // True once the bucket has been sealed (it is no longer the active
+        // bucket), which is when its `.meta` file starts to exist.
+        bool sealed = false;
+        // Set when the in-memory state differs from what the `.meta` file
+        // holds, cleared once the file has been rewritten. Only meaningful for
+        // a sealed bucket: an unsealed one is deliberately not persisted at
+        // all.
+        bool meta_dirty = false;
+        // Set when a sealed bucket still needs its master-owned mtime
+        // refreshed. This is a one-shot best-effort update: on failure the flag
+        // is cleared and the master logs once instead of retrying.
+        bool mtime_dirty = false;
+        // Tombstoned entries, kept for eviction bookkeeping.
+        uint64_t tombstones = 0;
         std::unordered_map<std::string, BucketEntry> entries;
     };
+
     using BucketPtr = std::shared_ptr<BucketState>;
 
+    struct BucketCreationReservation {
+        int64_t bucket_id = -1;
+    };
+
+    // --- helpers, called with mutex_ held only where the name says Locked ---
+
     std::string BucketDataPath(int64_t bucket_id) const;
-    tl::expected<BucketPtr, ErrorCode> EnsureActiveBucketLocked(
-        uint64_t required);
+    std::string BucketMetaPath(int64_t bucket_id) const;
+
+    // Serializes `bucket` into a PersistedBucketMetadata snapshot. Taken under
+    // `mutex_`; the file write happens outside it.
+    PersistedBucketMetadata SnapshotLocked(BucketState& bucket);
+
+    // Overwrites `bucket_id`'s single `.meta` file in place and syncs it.
+    tl::expected<void, ErrorCode> PersistMetadata(
+        const PersistedBucketMetadata& snapshot);
+
+    // Marks `bucket` as needing its `.meta` file (re)written. A bucket that is
+    // still active is never persisted, so the flag is only set once sealed.
+    void MarkMetaDirtyLocked(BucketState& bucket) const;
+
+    // Seals the currently active bucket - it stops accepting allocations - and
+    // marks it for persistence. Requires `mutex_`.
+    void SealActiveBucketLocked();
+
+    // Synchronous compatibility path used only when ready_bucket_target_ is 0.
+    // It reserves identity under the lock, preallocates outside it, then
+    // publishes the bucket as active without rolling back the monotonic id.
+    tl::expected<BucketPtr, ErrorCode> CreateBucketUnlocked(
+        std::unique_lock<std::mutex>& lock);
+
+    bool CanReserveBucketCreationLocked() const;
+    std::optional<BucketCreationReservation> ReserveBucketCreationLocked();
+    void FinishBucketCreationLocked(bool synchronous);
+    void RollbackBucketPublicationLocked(int64_t bucket_id,
+                                         const BucketPtr& bucket);
+    size_t EffectiveReadyTargetLocked() const;
+    BucketPtr PromoteReadyBucketLocked();
+    bool ActiveBucketHasSpaceLocked(uint64_t required,
+                                    BucketPtr* bucket = nullptr,
+                                    uint64_t allocation_alignment = 0) const;
+    void RequestRefillLocked();
+    void RecordBucketCreationFailureLocked(ErrorCode error);
+    void BucketCreateWorker();
+    void BucketDeleteWorker();
+    void WaitForPendingAsyncDeletes();
+    void StopBucketWorkers();
+    std::mutex& MetadataIoStripe(int64_t bucket_id);
+
+    // One-shot background sweep that reclaims the bucket files recorded by the
+    // disabled-recovery scan. Their ids are all below `next_bucket_id_`, so no
+    // bucket this process creates reuses a name in the list. Joined by
+    // StopBucketWorkers() before the fs adapter shuts down.
+    void LegacyCleanupWorker(std::vector<int64_t> bucket_ids);
+    std::vector<int64_t> DetachReadyBucketsLocked();
+    void UpdateBucketPoolMetricsLocked() const;
+
+    // Ensures an active bucket exists with at least `required` bytes free.
+    // Pool waits share the batch deadline. Synchronous filesystem creation and
+    // metadata flushes are not interrupted by this deadline.
+    tl::expected<BucketPtr, ErrorCode> EnsureActiveBucket(
+        std::unique_lock<std::mutex>& lock, uint64_t required,
+        std::chrono::steady_clock::time_point deadline,
+        uint64_t allocation_alignment = 0);
+
+    void TouchLruLocked(int64_t bucket_id, int64_t now_ns);
+    void RemoveFromLruLocked(int64_t bucket_id);
+    bool IsLowUtilizationLocked(const BucketState& bucket,
+                                double threshold) const;
+    void TrackLowUtilizationLocked(const BucketState& bucket,
+                                   bool front = false);
+    void RemoveFromLowUtilizationLocked(int64_t bucket_id);
+
+    // Applies one reservation to `bucket` and returns the descriptor.
     tl::expected<DistributedFSDescriptor, ErrorCode> ReserveInBucketLocked(
         BucketState& bucket, const std::string& key, uint64_t size);
-    BucketEntry* FindMatchingEntryLocked(
-        const std::string& key, const DistributedFSDescriptor& descriptor,
-        BucketPtr* bucket);
-    void TombstoneLocked(const std::string& key, BucketState& bucket,
-                         BucketEntry& entry);
-    void TouchLruLocked(int64_t bucket_id);
-    void AbortEvictionLocked(PendingEviction& pending, bool warm);
-    PendingEviction PrepareEvictionLocked(bool force_one);
+
+    // Rolls a reservation back out of `bucket` (used when a later entry of the
+    // same batch fails). Only valid while the reservation is the most recent
+    // one, which BatchAllocate guarantees by unwinding in reverse order.
+    void UnreserveInBucketLocked(BucketState& bucket, const std::string& key,
+                                 const DistributedFSDescriptor& descriptor);
+
+    // Matches `descriptor` against the recorded entry for `key`.
+    // Returns nullptr when the descriptor is stale.
+    BucketEntry* FindMatchingEntryLocked(const std::string& key,
+                                         const DistributedFSDescriptor& desc,
+                                         BucketPtr* out_bucket);
+
+    tl::expected<void, ErrorCode> RecoverFromDisk(bool recover_metadata);
+
+    void DeleteBucketFiles(int64_t bucket_id);
+
     uint64_t UsedBytesLocked() const;
 
     std::string fsdir_;
+    std::string fs_adapter_type_;
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
+
     uint64_t bucket_capacity_ = 0;
     uint64_t alignment_ = 4096;
+    uint64_t bucket_batch_alignment_ = 0;
     int64_t max_bucket_count_ = 0;
+    size_t ready_bucket_target_ = 4;
+    size_t bucket_create_concurrency_ = 2;
+    size_t bucket_delete_concurrency_ = 8;
+    std::chrono::milliseconds bucket_allocation_timeout_{25000};
+
     bool eviction_enabled_ = true;
     double eviction_high_watermark_ = 0.9;
     double eviction_low_watermark_ = 0.7;
+    double low_utilization_threshold_ = 0.0;
     std::chrono::seconds eviction_check_interval_{5};
-
+    // With the POSIX write context enabled, client write handles stop updating
+    // mtime, so the master refreshes it once when a bucket is sealed.
+    bool mtime_refresh_on_seal_ = false;
+    bool bucket_recovery_enabled_ = false;
     mutable std::mutex mutex_;
+    // Serializes `.meta` writes and eviction deletion per bucket stripe while
+    // allowing retirement to take an exclusive root barrier. Flush and eviction
+    // both revalidate BucketState pointer identity after taking the stripe
+    // lock so a captured operation cannot recreate or overwrite metadata for a
+    // bucket that has since been removed.
+    static constexpr size_t kMetadataIoStripeCount = 64;
+    std::shared_mutex metadata_io_root_mutex_;
+    std::array<std::mutex, kMetadataIoStripeCount> metadata_io_stripes_;
+    std::deque<int64_t> ready_bucket_ids_;
+    std::deque<EvictedBucket> delete_queue_;
+    size_t bucket_creations_in_flight_ = 0;
+    size_t async_deletes_in_flight_ = 0;
+    uint64_t async_delete_bytes_ = 0;
+    uint64_t async_delete_completion_seq_ = 0;
+    size_t waiting_allocators_ = 0;
+    bool synchronous_creation_in_flight_ = false;
+    bool stop_bucket_workers_ = false;
+    size_t initialization_creations_remaining_ = 0;
+    uint64_t bucket_creation_failure_sequence_ = 0;
+    ErrorCode last_bucket_creation_error_ = ErrorCode::OK;
+    std::chrono::steady_clock::time_point bucket_creation_retry_after_{};
+    std::chrono::seconds bucket_creation_retry_delay_{1};
+    std::condition_variable bucket_pool_cv_;
+    std::condition_variable delete_cv_;
+    std::vector<std::thread> bucket_create_workers_;
+    std::vector<std::thread> bucket_delete_workers_;
+    // One-shot sweep of legacy bucket files, spawned only when metadata
+    // recovery is disabled. Joined by StopBucketWorkers().
+    std::thread legacy_cleanup_worker_;
+    std::function<void()> before_bucket_preallocate_hook_for_testing_;
     std::unordered_map<int64_t, BucketPtr> buckets_;
     std::unordered_map<std::string, int64_t> key_index_;
-    std::list<int64_t> lru_;
-    std::unordered_map<int64_t, std::list<int64_t>::iterator> lru_index_;
-    // Evicted buckets whose file is still to be deleted, each with the time
-    // from which it may be: the epoch once a deletion failed.
-    std::unordered_map<int64_t, std::chrono::system_clock::time_point>
-        waiting_deletions_;
-    int64_t active_bucket_id_ = -1;
     int64_t next_bucket_id_ = 0;
+    int64_t active_bucket_id_ = -1;
+    uint64_t next_generation_ = 1;
+    uint64_t total_used_bytes_ = 0;
+    size_t evicting_bucket_count_ = 0;
+    size_t failed_delete_bucket_count_ = 0;
+    // Once the high watermark is crossed, keep evicting until usage falls
+    // below the low watermark; protected buckets may make that span several
+    // prepare/resolve rounds.
     bool eviction_active_ = false;
+
+    std::list<int64_t> lru_list_;
+    std::unordered_map<int64_t, std::list<int64_t>::iterator> lru_index_;
+    // Sealed, non-frozen, non-evicting buckets below low_utilization_threshold_.
+    // Scanned from the front; newly sparse and rejected (demoted) buckets join
+    // the back so rejected candidates do not starve other sparse buckets.
+    std::list<int64_t> low_utilization_buckets_;
+    std::unordered_map<int64_t, std::list<int64_t>::iterator>
+        low_utilization_index_;
+
+    std::vector<RecoveredReplica> recovered_replicas_;
+
+    std::shared_ptr<const BucketIdSnapshot> bucket_id_snapshot_;
+    std::atomic<uint64_t> bucket_snapshot_version_{0};
+
     std::atomic<bool> initialized_{false};
 };
 

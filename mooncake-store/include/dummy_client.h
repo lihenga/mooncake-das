@@ -37,7 +37,9 @@ class DummyClient : public PyClient {
                    const std::string &ssd_offload_path = "",
                    const std::string &tenant_id = "default",
                    bool enable_client_http_server = false,
-                   int client_http_port = DEFAULT_CLIENT_HTTP_PORT) {
+                   int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+                   bool enable_dfs_prefetch = true,
+                   bool enable_embedded_master = false) override {
         // Dummy client does not support real setup
         return -1;
     };
@@ -210,6 +212,11 @@ class DummyClient : public PyClient {
     int tearDownAll();
 
     int health_check() override;
+    int probe_dfs_read() override;
+    int probe_dfs_write() override;
+    std::vector<int> probe_dfs_health() override;
+    int set_dfs_access_policy(bool allow_read, bool allow_write) override;
+    int set_service_endpoint(const std::string& endpoint) override;
 
     tl::expected<UUID, ErrorCode> create_copy_task(
         const std::string &key, const std::vector<std::string> &targets);

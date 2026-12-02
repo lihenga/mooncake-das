@@ -1,17 +1,21 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <optional>
+#include <string>
 #include <unordered_set>
 
 #include "client_service.h"
 #include "client_buffer.h"
 #include "storage_backend.h"
 #include "pinned_buffer_pool.h"
+#include "dfs_buffer_usage.h"
 
 namespace mooncake {
 
 struct SsdMetric;
+class DistributedStorageBackend;
 
 class FileStorage {
    public:
@@ -21,6 +25,10 @@ class FileStorage {
     ~FileStorage();
 
     tl::expected<void, ErrorCode> Init();
+
+    tl::expected<void, ErrorCode> ProbeDfsRead();
+    tl::expected<void, ErrorCode> ProbeDfsWrite();
+    [[nodiscard]] bool IsDfsBackendReady() const;
 
     void RemoveAll();
 
@@ -99,14 +107,62 @@ class FileStorage {
         return pinned_restore_arena_allocator_ != nullptr;
     }
 
-    // Allocate request-scoped staging from the fixed-capacity accelerator-
-    // pinned restore arena. The returned handle releases its sub-allocation
-    // back to the arena; FileStorage retains ownership of the backing memory.
-    [[nodiscard]] std::optional<BufferHandle> AllocatePinnedStagingBuffer(
-        size_t size) {
-        if (!pinned_restore_arena_allocator_) return std::nullopt;
-        return pinned_restore_arena_allocator_->allocate(size);
+    [[nodiscard]] std::shared_ptr<ClientBufferAllocator>
+    UnifiedBufferAllocator() const {
+        return pinned_restore_arena_allocator_;
     }
+
+    [[nodiscard]] double PrefetchCapacityRatio() const {
+        return config_.prefetch_capacity_ratio;
+    }
+
+    // Effective prefetch bytes after the read and write protections have been
+    // carved out of the ratio-derived budget. Zero means prefetch cannot
+    // succeed regardless of the configured ratio.
+    [[nodiscard]] size_t UnifiedPrefetchLimitBytes() const {
+        return usage_tracker_ ? static_cast<size_t>(
+                                    usage_tracker_->PrefetchLimitBytes())
+                              : 0;
+    }
+
+    [[nodiscard]] size_t UnifiedBufferCapacity() const {
+        return pinned_restore_arena_ ? pinned_restore_arena_->capacity : 0;
+    }
+
+    [[nodiscard]] std::shared_ptr<DfsBufferUsageTracker>
+    UnifiedBufferUsageTracker() const {
+        return usage_tracker_;
+    }
+
+    // One-line description of the unified buffer state for allocation-failure
+    // logs: live usage per kind, admission limits, and the allocator's free
+    // space / largest contiguous region. Empty when the buffer is absent.
+    [[nodiscard]] std::string UnifiedBufferDiagnostics() const;
+
+    // Allocate request-scoped staging from the fixed-capacity pinned restore
+    // arena. The handle returns its sub-allocation to the arena on destruction.
+    // With max_wait > 0 the call waits up to that long for another holder to
+    // release enough room before reporting failure.
+    [[nodiscard]] std::optional<BufferHandle> AllocatePinnedStagingBuffer(
+        size_t size, size_t alignment = 1,
+        std::chrono::milliseconds max_wait =
+            std::chrono::milliseconds::zero()) const;
+
+    // How long a DFS read staging allocation may wait for space, resolved once
+    // from MC_STORE_DFS_READ_ARENA_WAIT_MS (default 10000 ms, 0 disables the
+    // wait). Kept as a member so the read hot path does not re-parse the
+    // environment on every allocation.
+    [[nodiscard]] std::chrono::milliseconds ReadArenaWait() const {
+        return read_arena_wait_;
+    }
+
+    // Allocate from the unified restore arena for prefetch and enforce the
+    // caller's active-capacity limit before publishing the handle.
+    [[nodiscard]] std::optional<BufferHandle> AllocatePinnedPrefetchBuffer(
+        size_t size, size_t alignment = 1) const;
+
+    [[nodiscard]] offset_allocator::OffsetAllocStorageReport
+    UnifiedBufferReport() const;
 
     /**
      * @brief Reports whether the backend still holds an entry for the key.
@@ -295,7 +351,10 @@ class FileStorage {
         const std::vector<std::string>& keys, const std::vector<int64_t>& sizes,
         bool prefer_pinned);
 
+    tl::expected<void, ErrorCode> InitDfs();
+
     void ClientBufferGCThreadFunc();
+    void DfsHeartbeatThreadFunc();
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -306,12 +365,19 @@ class FileStorage {
 
     std::shared_ptr<Client> client_;
     SsdMetric* ssd_metric_{nullptr};
+    std::shared_ptr<DfsBufferUsageTracker> usage_tracker_;
     std::string local_rpc_addr_;
-    // Pinned memory for GPU staging and SSD-to-GPU restores.
+    // Pinned memory for GPU staging and SSD/DFS-to-GPU restores.
     std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
-    PinnedBufferPool::Buffer pinned_restore_arena_;
+    // Allocators also retain the backing so timed-out DFS reads may safely
+    // finish after FileStorage is destroyed.
+    std::shared_ptr<PinnedBufferPool::Buffer> pinned_restore_arena_;
     std::shared_ptr<ClientBufferAllocator> pinned_restore_arena_allocator_;
+    // Resolved once at construction; the read hot path reads the member.
+    const std::chrono::milliseconds read_arena_wait_;
+    mutable std::mutex unified_prefetch_mutex_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
+    std::shared_ptr<DistributedStorageBackend> distributed_backend_;
     std::shared_ptr<ClientBufferAllocator> client_buffer_allocator_;
     mutable Mutex client_buffer_mutex_;
     std::unordered_map<uint64_t, std::shared_ptr<AllocatedBatch>> GUARDED_BY(
@@ -389,6 +455,11 @@ class FileStorage {
     std::thread heartbeat_thread_;
     std::atomic<bool> client_buffer_gc_running_;
     std::thread client_buffer_gc_thread_;
+    std::atomic<bool> dfs_heartbeat_running_{false};
+    std::thread dfs_heartbeat_thread_;
+    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
+    uint64_t dfs_snapshot_version_ = 0;
+    UUID dfs_snapshot_epoch_{};
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};
     // Set by DrainLocalDiskSegment under offloading_mutex_. Stops the

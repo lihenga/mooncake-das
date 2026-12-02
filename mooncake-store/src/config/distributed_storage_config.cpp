@@ -2,17 +2,24 @@
 
 #include <glog/logging.h>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string_view>
 
 #include "environ.h"
 #include "environment_variables.h"
+#include "storage/distributed/bucket_entry_layout.h"
 #include "storage/distributed/dfs_allocator_interface.h"
 
 namespace mooncake {
 namespace {
+// Bound parallel bucket staging buffers and background preallocation workers.
+constexpr int kMaxBatchReadThreads = 256;
+constexpr int kMaxBucketCreateConcurrency = 8;
+constexpr int kMaxBucketDeleteConcurrency = 32;
 
 bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
     if (config.eviction_low_watermark < 0.0 ||
@@ -32,8 +39,7 @@ bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
                    << config.deferred_free_duration.count();
         return false;
     }
-    if (config.eviction_enabled &&
-        config.eviction_check_interval.count() <= 0) {
+    if (config.eviction_enabled && config.eviction_check_interval.count() <= 0) {
         LOG(ERROR) << "DistributedStorageConfig: eviction_check_interval must "
                       "be positive when eviction is enabled, seconds="
                    << config.eviction_check_interval.count();
@@ -45,8 +51,8 @@ bool ValidateEvictionSettings(const DistributedStorageConfig& config) {
 }  // namespace
 
 std::optional<DfsAllocatorType> ParseDfsAllocatorType(std::string_view name) {
-    if (name == "shard") return DfsAllocatorType::SHARD;
-    if (name == "bucket") return DfsAllocatorType::BUCKET;
+    if (name == "shard" || name == "SHARD") return DfsAllocatorType::SHARD;
+    if (name == "bucket" || name == "BUCKET") return DfsAllocatorType::BUCKET;
     return std::nullopt;
 }
 
@@ -94,10 +100,9 @@ bool DistributedStorageConfig::Validate() const {
     if (UsesObjectStorage()) {
         return true;
     }
-    const auto parsed_allocator = ParseDfsAllocatorType(allocator_type);
-    if (!parsed_allocator) {
+    if (!allocator_type_valid) {
         LOG(ERROR) << "DistributedStorageConfig: unsupported allocator_type: "
-                   << allocator_type;
+                   << ToString(allocator_type);
         return false;
     }
     // alignment is shared by both allocators.
@@ -105,7 +110,7 @@ bool DistributedStorageConfig::Validate() const {
         LOG(ERROR) << "DistributedStorageConfig: alignment must be power of 2";
         return false;
     }
-    if (*parsed_allocator == DfsAllocatorType::SHARD) {
+    if (allocator_type == DfsAllocatorType::SHARD) {
         if (shard_count <= 0) {
             LOG(ERROR) << "DistributedStorageConfig: shard_count must > 0";
             return false;
@@ -119,14 +124,11 @@ bool DistributedStorageConfig::Validate() const {
             return false;
         }
     }
-    if (*parsed_allocator == DfsAllocatorType::BUCKET &&
-        (bucket_capacity == 0 || bucket_capacity % alignment != 0 ||
-         bucket_capacity >
-             static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-         max_bucket_count <= 0 ||
-         bucket_capacity > std::numeric_limits<uint64_t>::max() /
-                               static_cast<uint64_t>(max_bucket_count))) {
-        LOG(ERROR) << "DistributedStorageConfig: invalid bucket capacity/count";
+    if (batch_get_max_inflight_batches == 0 || batch_get_max_inflight_bytes == 0) {
+        return false;
+    }
+    if (allocator_type == DfsAllocatorType::BUCKET &&
+        !ValidateForBucketAllocator()) {
         return false;
     }
     if (!single_tenant) {
@@ -164,8 +166,6 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_DISTRIBUTED_FS_TYPE, config.fs_adapter_type);
     config.fs_adapter_type =
         Environ::ReadOr(Variables::MOONCAKE_DFS_FS_ADAPTER, legacy_fs_adapter);
-    config.allocator_type = Environ::ReadOr(Variables::MOONCAKE_DFS_ALLOCATOR,
-                                            config.allocator_type);
     config.object_storage_config_path = Environ::ReadOr(
         Variables::MOONCAKE_KVCS_EFC_CONFIG, config.object_storage_config_path);
     config.enable_health_check =
@@ -181,6 +181,12 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
         Variables::MOONCAKE_DFS_MAX_BUCKET_COUNT, config.max_bucket_count);
     config.alignment =
         Environ::ReadOr(Variables::MOONCAKE_DFS_ALIGNMENT, config.alignment);
+    config.bucket_batch_alignment = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT,
+        config.bucket_batch_alignment);
+    config.posix_write_context_enabled =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED,
+                        config.posix_write_context_enabled);
     config.single_tenant = Environ::ReadOr(
         Variables::MOONCAKE_DFS_SINGLE_TENANT, config.single_tenant);
     config.eviction_enabled = Environ::ReadOr(
@@ -201,27 +207,221 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     config.eviction_check_interval = std::chrono::seconds(Environ::ReadOr(
         Variables::MOONCAKE_DFS_EVICTION_CHECK_INTERVAL,
         static_cast<int>(config.eviction_check_interval.count())));
+    config.low_utilization_threshold = Environ::GetDouble(
+        "MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_THRESHOLD",
+        config.low_utilization_threshold);
+    const bool valid_low_utilization_threshold =
+        std::isfinite(config.low_utilization_threshold) &&
+        config.low_utilization_threshold >= 0.0 &&
+        config.low_utilization_threshold < 1.0;
+    if (!valid_low_utilization_threshold) {
+        LOG(WARNING) << "Invalid MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_THRESHOLD="
+                     << config.low_utilization_threshold
+                     << "; using default 0.05";
+        config.low_utilization_threshold = 0.05;
+    }
+    config.low_utilization_evictions_per_tick = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_EVICTIONS_PER_TICK,
+        config.low_utilization_evictions_per_tick);
+    if (config.low_utilization_evictions_per_tick < 0) {
+        LOG(WARNING)
+            << "Invalid MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_EVICTIONS_PER_TICK="
+            << config.low_utilization_evictions_per_tick
+            << "; using default 1";
+        config.low_utilization_evictions_per_tick = 1;
+    }
+    config.low_utilization_eviction_attempts_per_tick = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_ATTEMPTS_PER_TICK,
+        config.low_utilization_eviction_attempts_per_tick);
+    if (config.low_utilization_eviction_attempts_per_tick < 1) {
+        LOG(WARNING)
+            << "Invalid MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_ATTEMPTS_PER_TICK="
+            << config.low_utilization_eviction_attempts_per_tick
+            << "; using default 8";
+        config.low_utilization_eviction_attempts_per_tick = 8;
+    }
+    // An unknown allocator type name is recorded rather than corrected, so the
+    // master surfaces a configuration error instead of silently using SHARD.
+    const std::string allocator_type_name = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_ALLOCATOR_TYPE,
+        Environ::ReadOr(Variables::MOONCAKE_DFS_ALLOCATOR,
+                        std::string(ToString(config.allocator_type))));
+    if (auto parsed = ParseDfsAllocatorType(allocator_type_name)) {
+        config.allocator_type = *parsed;
+    } else {
+        LOG(ERROR) << "Unknown MOONCAKE_DFS_ALLOCATOR_TYPE '"
+                   << allocator_type_name << "', expected 'shard' or 'bucket'";
+        config.allocator_type_valid = false;
+    }
+    config.bucket_recovery_enabled = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED,
+        config.bucket_recovery_enabled);
+    config.ready_bucket_target = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_READY_BUCKET_COUNT, config.ready_bucket_target);
+    config.bucket_create_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY,
+        config.bucket_create_concurrency);
+    config.bucket_delete_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BUCKET_DELETE_CONCURRENCY,
+        config.bucket_delete_concurrency);
+    config.eviction_concurrency = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_EVICTION_CONCURRENCY,
+        config.eviction_concurrency);
+    config.bucket_allocation_timeout_ms =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS,
+                        config.bucket_allocation_timeout_ms);
+    config.batch_read_threads = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_READ_THREADS, config.batch_read_threads);
+    config.batch_read_merge_enabled = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED,
+        config.batch_read_merge_enabled);
+    config.direct_read_enabled = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_DIRECT_READ_ENABLED, config.direct_read_enabled);
+    config.batch_get_timeout_ms = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS, config.batch_get_timeout_ms);
+    config.batch_timeout_fixed_ms = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS,
+        config.batch_timeout_fixed_ms);
+    config.batch_get_max_inflight_batches = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_GET_MAX_INFLIGHT_BATCHES,
+        config.batch_get_max_inflight_batches);
+    config.batch_get_max_inflight_bytes = Environ::ReadOr(
+        Variables::MOONCAKE_DFS_BATCH_GET_MAX_INFLIGHT_BYTES,
+        config.batch_get_max_inflight_bytes);
     return config;
 }
 
 std::string DistributedStorageConfig::FormatStr() const {
     std::ostringstream oss;
     oss << "fsdir=" << fsdir << ", fs_adapter_type=" << fs_adapter_type
-        << ", allocator_type=" << allocator_type
         << ", enable_health_check=" << enable_health_check
         << ", shard_count=" << shard_count
-        << ", shard_capacity=" << shard_capacity
-        << ", bucket_capacity=" << bucket_capacity
-        << ", max_bucket_count=" << max_bucket_count
-        << ", alignment=" << alignment << ", single_tenant=" << single_tenant
+        << ", shard_capacity=" << shard_capacity << ", alignment=" << alignment
+        << ", bucket_batch_alignment=" << bucket_batch_alignment
+        << ", single_tenant=" << single_tenant
         << ", eviction_enabled=" << eviction_enabled
         << ", eviction_high_watermark=" << eviction_high_watermark
         << ", eviction_low_watermark=" << eviction_low_watermark
+        << ", low_utilization_threshold=" << low_utilization_threshold
+        << ", low_utilization_evictions_per_tick="
+        << low_utilization_evictions_per_tick
+        << ", low_utilization_eviction_attempts_per_tick="
+        << low_utilization_eviction_attempts_per_tick
         << ", deferred_free_seconds=" << deferred_free_duration.count()
         << ", eviction_check_interval_seconds="
         << eviction_check_interval.count()
-        << ", object_storage_config_path=" << object_storage_config_path;
+        << ", allocator_type=" << ToString(allocator_type)
+        << ", bucket_capacity=" << bucket_capacity
+        << ", bucket_recovery_enabled=" << bucket_recovery_enabled
+        << ", posix_write_context_enabled=" << posix_write_context_enabled
+        << ", max_bucket_count=" << max_bucket_count
+        << ", ready_bucket_target=" << ready_bucket_target
+        << ", bucket_create_concurrency=" << bucket_create_concurrency
+        << ", bucket_delete_concurrency=" << bucket_delete_concurrency
+        << ", eviction_concurrency=" << eviction_concurrency
+        << ", bucket_allocation_timeout_ms=" << bucket_allocation_timeout_ms
+        << ", batch_read_threads=" << batch_read_threads
+        << ", batch_read_merge_enabled=" << batch_read_merge_enabled
+        << ", direct_read_enabled=" << direct_read_enabled
+        << ", batch_get_timeout_ms=" << batch_get_timeout_ms
+        << ", batch_timeout_fixed_ms=" << batch_timeout_fixed_ms
+        << ", batch_get_max_inflight_batches=" << batch_get_max_inflight_batches
+        << ", object_storage_config_path=" << object_storage_config_path
+        << ", batch_get_max_inflight_bytes=" << batch_get_max_inflight_bytes;
     return oss.str();
+}
+
+bool DistributedStorageConfig::IsReplicaEnabledFromEnvironment() {
+    const bool enabled = Environ::ReadOr(
+        DistributedStorageEnvironmentVariables::MOONCAKE_DFS_FORCE_ONE_REPLICA,
+        false);
+    static std::once_flag log_once;
+    std::call_once(log_once, [enabled] {
+        LOG(INFO) << "MOONCAKE_DFS_FORCE_ONE_REPLICA is "
+                  << (enabled ? "true" : "false");
+    });
+    return enabled;
+}
+
+bool DistributedStorageConfig::ValidateForBucketAllocator() const {
+    if (bucket_capacity == 0 ||
+        bucket_capacity >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        LOG(ERROR) << "DistributedStorageConfig: bucket_capacity must > 0";
+        return false;
+    }
+    if (!IsValidBucketAlignment(alignment)) {
+        LOG(ERROR) << "DistributedStorageConfig: alignment must be a power of "
+                      "2, alignment="
+                   << alignment;
+        return false;
+    }
+    // bucket_batch_alignment is a master-side placement hint. It is validated
+    // and normalized by the bucket allocator so that a client sharing the same
+    // environment never fails to start because of it.
+    if (bucket_capacity % alignment != 0) {
+        LOG(ERROR) << "DistributedStorageConfig: bucket_capacity ("
+                   << bucket_capacity << ") must be a multiple of alignment ("
+                   << alignment << ")";
+        return false;
+    }
+    if (max_bucket_count <= 0) {
+        // A fixed denominator is required for stable eviction watermarks.
+        LOG(ERROR) << "DistributedStorageConfig: max_bucket_count must > 0 in "
+                      "bucket allocator mode, max_bucket_count="
+                   << max_bucket_count;
+        return false;
+    }
+    if (max_bucket_count > kMaxBucketId) {
+        LOG(ERROR) << "DistributedStorageConfig: max_bucket_count ("
+                   << max_bucket_count << ") exceeds the addressable maximum ("
+                   << kMaxBucketId << ")";
+        return false;
+    }
+    if (static_cast<uint64_t>(max_bucket_count) >
+        std::numeric_limits<uint64_t>::max() / bucket_capacity) {
+        LOG(ERROR) << "DistributedStorageConfig: max_bucket_count * "
+                      "bucket_capacity overflows";
+        return false;
+    }
+    if (ready_bucket_target < 0) {
+        LOG(ERROR) << "DistributedStorageConfig: ready_bucket_target must be "
+                      "non-negative, ready_bucket_target="
+                   << ready_bucket_target;
+        return false;
+    }
+    if (bucket_allocation_timeout_ms <= 0) {
+        LOG(ERROR) << "DistributedStorageConfig: bucket_allocation_timeout_ms "
+                      "must be positive, bucket_allocation_timeout_ms="
+                   << bucket_allocation_timeout_ms;
+        return false;
+    }
+    if (bucket_create_concurrency < 1 ||
+        bucket_create_concurrency > kMaxBucketCreateConcurrency) {
+        LOG(ERROR)
+            << "DistributedStorageConfig: bucket_create_concurrency must be "
+               "in [1, "
+            << kMaxBucketCreateConcurrency
+            << "], bucket_create_concurrency=" << bucket_create_concurrency;
+        return false;
+    }
+    if (bucket_delete_concurrency < 0 ||
+        bucket_delete_concurrency > kMaxBucketDeleteConcurrency) {
+        LOG(ERROR)
+            << "DistributedStorageConfig: bucket_delete_concurrency must be "
+               "in [0, "
+            << kMaxBucketDeleteConcurrency
+            << "], bucket_delete_concurrency=" << bucket_delete_concurrency;
+        return false;
+    }
+    if (batch_read_threads < 1 || batch_read_threads > kMaxBatchReadThreads) {
+        LOG(ERROR) << "DistributedStorageConfig: batch_read_threads must be in "
+                      "[1, "
+                   << kMaxBatchReadThreads
+                   << "], batch_read_threads=" << batch_read_threads;
+        return false;
+    }
+    return true;
 }
 
 }  // namespace mooncake

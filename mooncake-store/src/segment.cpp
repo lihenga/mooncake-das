@@ -211,6 +211,10 @@ ErrorCode ScopedSegmentAccess::MountSegment(
                 existing->second.buf_allocator->SetLocality(segment.locality);
             }
         }
+        segment_manager_->RefreshActiveClientMetric(client_id);
+        if (client_liveness) {
+            client_liveness->RecordMemorySegmentSize(mounted.size);
+        }
         return ErrorCode::SEGMENT_ALREADY_EXISTS;
     }
     const uintptr_t buffer = segment.base;
@@ -226,6 +230,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
                 LOG(ERROR) << "Cxl global allocator has not been initialized.";
                 return ErrorCode::INTERNAL_ERROR;
             }
+            if (client_liveness) {
+                client_liveness->RecordMemorySegmentSize(size);
+            }
             auto registration =
                 segment_manager_->allocator_manager_.addAllocator(
                     segment.name, allocator, std::move(client_liveness));
@@ -235,6 +242,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
             segment_manager_->client_by_name_[segment.name] = client_id;
             segment_manager_->segment_id_by_name_[segment.name] = segment.id;
             AddHostSegment(segment_manager_->segments_by_host_, segment);
+            segment_manager_->RefreshActiveClientMetric(client_id);
 
             LOG(INFO) << "[CXL Segment Mounted Successfully] Segment name: "
                       << segment.name
@@ -270,6 +278,9 @@ ErrorCode ScopedSegmentAccess::MountSegment(
     allocator->SetLocality(segment.locality);
 
     allocator->AttachUsageTracker(segment_manager_->usage_tracker_);
+    if (client_liveness) {
+        client_liveness->RecordMemorySegmentSize(size);
+    }
     auto registration = segment_manager_->allocator_manager_.addAllocator(
         segment.name, allocator, std::move(client_liveness));
     segment_manager_->client_segments_[client_id].push_back(segment.id);
@@ -279,6 +290,7 @@ ErrorCode ScopedSegmentAccess::MountSegment(
     segment_manager_->segment_id_by_name_[segment.name] = segment.id;
     AddHostSegment(segment_manager_->segments_by_host_, segment);
     MasterMetricManager::instance().inc_total_mem_capacity(segment.name, size);
+    segment_manager_->RefreshActiveClientMetric(client_id);
 
     return ErrorCode::OK;
 }
@@ -294,6 +306,10 @@ void ScopedSegmentAccess::BindClientLiveness(
                 segment_manager_->mounted_segments_.find(segment_id);
             if (mounted_it != segment_manager_->mounted_segments_.end() &&
                 mounted_it->second.allocator_registration) {
+                if (client_liveness) {
+                    client_liveness->RecordMemorySegmentSize(
+                        mounted_it->second.segment.size);
+                }
                 mounted_it->second.allocator_registration->BindClientLiveness(
                     client_liveness);
             }
@@ -610,6 +626,9 @@ ErrorCode ScopedSegmentAccess::CommitUnmountSegment(
     }
     // Remove from mounted_segments_
     segment_manager_->mounted_segments_.erase(mounted);
+    if (segment_manager_->metric_memory_clients_.contains(client_id)) {
+        segment_manager_->RefreshActiveClientMetric(client_id);
+    }
 
     // Decrease the total capacity
     if (!is_cxl) {
@@ -1101,6 +1120,35 @@ StorageUsageSnapshot NoFSegmentManager::GetUsageSnapshot() const {
                           counted_allocators);
     }
     return snapshot;
+}
+
+SegmentManager::~SegmentManager() { ReleaseActiveClientMetrics(); }
+
+void SegmentManager::RefreshActiveClientMetric(const UUID& client_id) {
+    const auto client = client_segments_.find(client_id);
+    const bool has_memory =
+        client != client_segments_.end() &&
+        std::any_of(client->second.begin(), client->second.end(),
+                    [this](const UUID& segment_id) {
+                        const auto segment = mounted_segments_.find(segment_id);
+                        return segment != mounted_segments_.end() &&
+                               segment->second.segment.size > 0;
+                    });
+    if (has_memory) {
+        if (metric_memory_clients_.insert(client_id).second) {
+            MasterMetricManager::instance().inc_active_clients();
+        }
+    } else if (metric_memory_clients_.erase(client_id) > 0) {
+        MasterMetricManager::instance().dec_active_clients();
+    }
+}
+
+void SegmentManager::ReleaseActiveClientMetrics() {
+    if (!metric_memory_clients_.empty()) {
+        MasterMetricManager::instance().dec_active_clients(
+            metric_memory_clients_.size());
+    }
+    metric_memory_clients_.clear();
 }
 
 void SegmentManager::releaseCapacityMetrics() {

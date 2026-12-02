@@ -20,6 +20,37 @@
 namespace mooncake {
 namespace {
 
+void StampDfsEpoch(std::vector<Replica::Descriptor>& replicas,
+                   const UUID& epoch) {
+    for (auto& replica : replicas) {
+        if (replica.is_dfs_replica()) {
+            replica.get_dfs_descriptor().master_epoch = epoch;
+        }
+    }
+}
+
+void StampDfsEpoch(
+    std::unordered_map<std::string, std::vector<Replica::Descriptor>>&
+        responses,
+    const UUID& epoch) {
+    for (auto& [key, replicas] : responses) StampDfsEpoch(replicas, epoch);
+}
+
+void StampDfsEpoch(GetReplicaListResponse& response, const UUID& epoch) {
+    StampDfsEpoch(response.replicas, epoch);
+}
+
+template <typename T>
+void StampDfsEpoch(tl::expected<T, ErrorCode>& result, const UUID& epoch) {
+    if (result) StampDfsEpoch(*result, epoch);
+}
+
+template <typename T>
+void StampDfsEpoch(std::vector<tl::expected<T, ErrorCode>>& results,
+                   const UUID& epoch) {
+    for (auto& result : results) StampDfsEpoch(result, epoch);
+}
+
 tl::expected<TenantId, ErrorCode> ResolveRequestTenantId(std::string_view raw) {
     TenantId tenant_id{std::string(raw)};
     if (!tenant_id.IsValid()) {
@@ -151,6 +182,10 @@ WrappedMasterService::CalcCacheStats() {
     return MasterMetricManager::instance().calculate_cache_stats();
 }
 
+void WrappedMasterService::RefreshDfsMetrics() const {
+    master_service_.RefreshDfsMetrics();
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::ExistKey(
     const std::string& key, const std::string& tenant_id) {
     return execute_rpc(
@@ -193,7 +228,49 @@ std::vector<tl::expected<bool, ErrorCode>> WrappedMasterService::BatchExistKey(
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
+        MasterMetricManager::instance().inc_batch_exist_key_failures(
+            failure_count);
+    } else if (failure_count != 0) {
+        MasterMetricManager::instance().inc_batch_exist_key_partial_success(
+            failure_count);
+    }
+
+    timer.LogResponse("total=", result.size(),
+                      ", success=", result.size() - failure_count,
+                      ", failures=", failure_count);
+    return result;
+}
+
+std::vector<tl::expected<bool, ErrorCode>>
+WrappedMasterService::BatchExistKeyByReplicaType(
+    const std::vector<std::string>& keys, const std::string& tenant_id,
+    ReplicaType replica_type) {
+    ScopedVLogTimer timer(1, "BatchExistKeyByReplicaType");
+    const size_t total_keys = keys.size();
+    timer.LogRequest("keys_count=", total_keys,
+                     ", replica_type=", static_cast<int>(replica_type));
+    MasterMetricManager::instance().inc_batch_exist_key_requests(total_keys);
+
+    auto result = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        keys.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchExistKeyByReplicaType(
+                keys, resolved_tenant_id, replica_type);
+        });
+
+    size_t failure_count = 0;
+    for (size_t i = 0; i < result.size(); ++i) {
+        if (!result[i].has_value()) {
+            failure_count++;
+            LOG(ERROR) << "BatchExistKeyByReplicaType failed for key[" << i
+                       << "] '" << keys[i] << "': "
+                       << toString(result[i].error());
+        }
+    }
+
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_exist_key_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -264,7 +341,7 @@ WrappedMasterService::BatchQueryIp(const std::vector<UUID>& client_ids) {
         }
     }
 
-    if (failure_count == total_client_ids) {
+    if (failure_count != 0 && failure_count == total_client_ids) {
         MasterMetricManager::instance().inc_batch_query_ip_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -311,7 +388,7 @@ WrappedMasterService::BatchReplicaClear(
                           ", failed=", failure_count);
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_replica_clear_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -327,7 +404,7 @@ tl::expected<std::unordered_map<std::string, std::vector<Replica::Descriptor>>,
              ErrorCode>
 WrappedMasterService::GetReplicaListByRegex(const std::string& str,
                                             const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "GetReplicaListByRegex",
         [&] {
             return WithRequestTenant(
@@ -348,12 +425,14 @@ WrappedMasterService::GetReplicaListByRegex(const std::string& str,
             MasterMetricManager::instance()
                 .inc_get_replica_list_by_regex_failures();
         });
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    return result;
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
 WrappedMasterService::GetReplicaList(const std::string& key,
                                      const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "GetReplicaList",
         [&] {
             return WithRequestTenant(
@@ -378,6 +457,8 @@ WrappedMasterService::GetReplicaList(const std::string& key,
         [] {
             MasterMetricManager::instance().inc_get_replica_list_failures();
         });
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    return result;
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
@@ -422,7 +503,7 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_get_replica_list_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -433,25 +514,28 @@ WrappedMasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
+    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
     return results;
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
 WrappedMasterService::BatchGetReplicaListForAdmin(
     const std::vector<std::string>& keys, const std::string& tenant_id) {
-    return WithRequestTenantBatch(
+    auto result = WithRequestTenantBatch(
         master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
                                                : TenantId::kDefaultValue,
         keys.size(), [&](const TenantId& resolved_tenant_id) {
             return master_service_.BatchGetReplicaListForAdmin(
                 keys, resolved_tenant_id);
         });
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    return result;
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
 WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                                              const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "GetReplicaListForAdmin",
         [&] {
             return WithRequestTenant(
@@ -464,6 +548,8 @@ WrappedMasterService::GetReplicaListForAdmin(const std::string& key,
                 });
         },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    return result;
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -488,6 +574,7 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
     if (!result && result.error() == ErrorCode::OBJECT_ALREADY_EXISTS) {
         MasterMetricManager::instance().inc_put_start_object_already_exists();
     }
@@ -496,7 +583,16 @@ WrappedMasterService::PutStart(const UUID& client_id, const std::string& key,
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
     const UUID& client_id, const ObjectMeta& object_meta,
-    ReplicaType replica_type, const std::string& tenant_id) {
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_end_requests();
+        MasterMetricManager::instance().inc_put_end_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in PutEnd";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     return execute_rpc(
         "PutEnd",
         [&] {
@@ -519,7 +615,15 @@ tl::expected<void, ErrorCode> WrappedMasterService::PutEnd(
 
 tl::expected<void, ErrorCode> WrappedMasterService::PutRevoke(
     const UUID& client_id, const std::string& key, ReplicaType replica_type,
-    const std::string& tenant_id) {
+    const std::string& tenant_id, const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_revoke_requests();
+        MasterMetricManager::instance().inc_put_revoke_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in PutRevoke";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     return execute_rpc(
         "PutRevoke",
         [&] {
@@ -596,6 +700,13 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                 }
             }
         }
+    } else if (config.dfs_replica_num > 0 &&
+               master_service_.UsesDfsBucketAllocator()) {
+        // Go through MasterService::BatchPutStart so DFS space for the whole
+        // batch is reserved in one allocator call, keeping the batch's entries
+        // contiguous instead of interleaved with other clients' batches.
+        results = master_service_.BatchPutStart(
+            client_id, keys, resolved_tenant_id.value(), slice_lengths, config);
     } else {
         ReplicateConfig key_config = config;
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -632,7 +743,7 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
                      << " keys" << PUT_NO_SPACE_HELPER_STR;
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_start_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -643,12 +754,27 @@ WrappedMasterService::BatchPutStart(const UUID& client_id,
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
+    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
     return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
-    ReplicaType replica_type, const std::string& tenant_id) {
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_end_requests(
+            object_metas.size());
+        if (!object_metas.empty()) {
+            MasterMetricManager::instance().inc_batch_put_end_failures(
+                object_metas.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchPutEnd";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            object_metas.size(), tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
     ScopedVLogTimer timer(1, "BatchPutEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
@@ -672,7 +798,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_end_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -688,7 +814,21 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutEnd(
 
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     const UUID& client_id, const std::vector<std::string>& keys,
-    ReplicaType replica_type, const std::string& tenant_id) {
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_revoke_requests(
+            keys.size());
+        if (!keys.empty()) {
+            MasterMetricManager::instance().inc_batch_put_revoke_failures(
+                keys.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchPutRevoke";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
     ScopedVLogTimer timer(1, "BatchPutRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
@@ -717,7 +857,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_revoke_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -731,12 +871,224 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchPutRevoke(
     return results;
 }
 
+// === generation-fenced completion (V2) ===
+//
+// These carry the DFS allocation generation a write owns, so a completion that
+// arrives after its key was rewritten cannot commit or revoke the allocation
+// that replaced it. The generation is turned into the optional form the master
+// compares against; 0 keeps the previous behaviour.
+
+namespace {
+
+std::optional<uint64_t> DfsGenerationFromV2(uint64_t generation) {
+    if (generation == 0) return std::nullopt;
+    return generation;
+}
+
+}  // namespace
+
+tl::expected<void, ErrorCode> WrappedMasterService::PutEndV2(
+    const UUID& client_id, const ObjectMetaV2& object_meta,
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_end_requests();
+        MasterMetricManager::instance().inc_put_end_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in PutEndV2";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+    return execute_rpc(
+        "PutEndV2",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.PutEndWithGeneration(
+                        client_id,
+                        ObjectMeta{object_meta.key,
+                                   object_meta.object_checksum},
+                        DfsGenerationFromV2(object_meta.dfs_generation),
+                        resolved_tenant_id, replica_type);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("client_id=", client_id,
+                             ", key=", object_meta.key,
+                             ", dfs_generation=", object_meta.dfs_generation);
+        },
+        [] { MasterMetricManager::instance().inc_put_end_requests(); },
+        [] { MasterMetricManager::instance().inc_put_end_failures(); });
+}
+
+tl::expected<void, ErrorCode> WrappedMasterService::PutRevokeV2(
+    const UUID& client_id, const RevokeObjectMetaV2& object_meta,
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_revoke_requests();
+        MasterMetricManager::instance().inc_put_revoke_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in PutRevokeV2";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+    return execute_rpc(
+        "PutRevokeV2",
+        [&] {
+            return WithRequestTenant(
+                master_service_.IsTenantQuotaEnabled()
+                    ? std::string_view(tenant_id)
+                    : TenantId::kDefaultValue,
+                [&](const TenantId& resolved_tenant_id) {
+                    return master_service_.PutRevokeWithGeneration(
+                        client_id, object_meta.key,
+                        DfsGenerationFromV2(object_meta.dfs_generation),
+                        resolved_tenant_id, replica_type);
+                });
+        },
+        [&](auto& timer) {
+            timer.LogRequest("client_id=", client_id,
+                             ", key=", object_meta.key,
+                             ", dfs_generation=", object_meta.dfs_generation);
+        },
+        [] { MasterMetricManager::instance().inc_put_revoke_requests(); },
+        [] { MasterMetricManager::instance().inc_put_revoke_failures(); });
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPutEndV2(
+    const UUID& client_id, const std::vector<ObjectMetaV2>& object_metas,
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_end_requests(
+            object_metas.size());
+        if (!object_metas.empty()) {
+            MasterMetricManager::instance().inc_batch_put_end_failures(
+                object_metas.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchPutEndV2";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            object_metas.size(),
+            tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
+    ScopedVLogTimer timer(1, "BatchPutEndV2");
+    const size_t total_keys = object_metas.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+    MasterMetricManager::instance().inc_batch_put_end_requests(total_keys);
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        object_metas.size(), [&](const TenantId& resolved_tenant_id) {
+            std::vector<tl::expected<void, ErrorCode>> batch_results;
+            batch_results.reserve(object_metas.size());
+            for (const auto& object_meta : object_metas) {
+                batch_results.emplace_back(
+                    master_service_.PutEndWithGeneration(
+                        client_id,
+                        ObjectMeta{object_meta.key,
+                                   object_meta.object_checksum},
+                        DfsGenerationFromV2(object_meta.dfs_generation),
+                        resolved_tenant_id, replica_type));
+            }
+            return batch_results;
+        });
+
+    size_t failure_count = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            failure_count++;
+            LOG(ERROR) << "BatchPutEndV2 failed for key[" << i << "] '"
+                       << object_metas[i].key
+                       << "': " << toString(results[i].error());
+        }
+    }
+    if (failure_count != 0 && failure_count == total_keys) {
+        MasterMetricManager::instance().inc_batch_put_end_failures(
+            failure_count);
+    } else if (failure_count != 0) {
+        MasterMetricManager::instance().inc_batch_put_end_partial_success(
+            failure_count);
+    }
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchPutRevokeV2(
+    const UUID& client_id, const std::vector<RevokeObjectMetaV2>& object_metas,
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_revoke_requests(
+            object_metas.size());
+        if (!object_metas.empty()) {
+            MasterMetricManager::instance().inc_batch_put_revoke_failures(
+                object_metas.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchPutRevokeV2";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            object_metas.size(),
+            tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
+    ScopedVLogTimer timer(1, "BatchPutRevokeV2");
+    const size_t total_keys = object_metas.size();
+    timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
+    MasterMetricManager::instance().inc_batch_put_revoke_requests(total_keys);
+
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        object_metas.size(), [&](const TenantId& resolved_tenant_id) {
+            std::vector<tl::expected<void, ErrorCode>> batch_results;
+            batch_results.reserve(object_metas.size());
+            for (const auto& object_meta : object_metas) {
+                batch_results.emplace_back(
+                    master_service_.PutRevokeWithGeneration(
+                        client_id, object_meta.key,
+                        DfsGenerationFromV2(object_meta.dfs_generation),
+                        resolved_tenant_id, replica_type));
+            }
+            return batch_results;
+        });
+
+    size_t failure_count = 0;
+    for (size_t i = 0; i < results.size(); ++i) {
+        if (!results[i].has_value()) {
+            failure_count++;
+            LOG(ERROR) << "BatchPutRevokeV2 failed for key[" << i << "] '"
+                       << object_metas[i].key
+                       << "': " << toString(results[i].error());
+        }
+    }
+    if (failure_count != 0 && failure_count == total_keys) {
+        MasterMetricManager::instance().inc_batch_put_revoke_failures(
+            failure_count);
+    } else if (failure_count != 0) {
+        MasterMetricManager::instance().inc_batch_put_revoke_partial_success(
+            failure_count);
+    }
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                   const uint64_t slice_length,
                                   const ReplicateConfig& config,
                                   const std::string& tenant_id) {
-    return execute_rpc(
+    auto result = execute_rpc(
         "UpsertStart",
         [&] {
             return WithWriteTenant(tenant_id,
@@ -753,11 +1105,22 @@ WrappedMasterService::UpsertStart(const UUID& client_id, const std::string& key,
         },
         [&] { MasterMetricManager::instance().inc_put_start_requests(); },
         [] { MasterMetricManager::instance().inc_put_start_failures(); });
+    StampDfsEpoch(result, master_service_.GetDfsMasterEpoch());
+    return result;
 }
 
 tl::expected<void, ErrorCode> WrappedMasterService::UpsertEnd(
     const UUID& client_id, const ObjectMeta& object_meta,
-    ReplicaType replica_type, const std::string& tenant_id) {
+    ReplicaType replica_type, const std::string& tenant_id,
+    const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_end_requests();
+        MasterMetricManager::instance().inc_put_end_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in UpsertEnd";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     return execute_rpc(
         "UpsertEnd",
         [&] {
@@ -780,7 +1143,15 @@ tl::expected<void, ErrorCode> WrappedMasterService::UpsertEnd(
 
 tl::expected<void, ErrorCode> WrappedMasterService::UpsertRevoke(
     const UUID& client_id, const std::string& key, ReplicaType replica_type,
-    const std::string& tenant_id) {
+    const std::string& tenant_id, const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_put_revoke_requests();
+        MasterMetricManager::instance().inc_put_revoke_failures();
+        LOG(WARNING) << "Rejecting stale DFS allocation in UpsertRevoke";
+        return tl::make_unexpected(ErrorCode::INVALID_WRITE);
+    }
+
     return execute_rpc(
         "UpsertRevoke",
         [&] {
@@ -846,7 +1217,7 @@ WrappedMasterService::BatchUpsertStart(
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_start_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -857,12 +1228,26 @@ WrappedMasterService::BatchUpsertStart(
     timer.LogResponse("total=", results.size(),
                       ", success=", results.size() - failure_count,
                       ", failures=", failure_count);
+    StampDfsEpoch(results, master_service_.GetDfsMasterEpoch());
     return results;
 }
 
 std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
     const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
-    const std::string& tenant_id) {
+    const std::string& tenant_id, const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_end_requests(
+            object_metas.size());
+        if (!object_metas.empty()) {
+            MasterMetricManager::instance().inc_batch_put_end_failures(
+                object_metas.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchUpsertEnd";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            object_metas.size(), tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
     ScopedVLogTimer timer(1, "BatchUpsertEnd");
     const size_t total_keys = object_metas.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
@@ -886,7 +1271,7 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_end_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -903,7 +1288,21 @@ std::vector<tl::expected<void, ErrorCode>> WrappedMasterService::BatchUpsertEnd(
 std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
                                         const std::vector<std::string>& keys,
-                                        const std::string& tenant_id) {
+                                        const std::string& tenant_id,
+                                        const UUID& dfs_epoch) {
+    if (dfs_epoch != UUID{} &&
+        dfs_epoch != master_service_.GetDfsMasterEpoch()) {
+        MasterMetricManager::instance().inc_batch_put_revoke_requests(
+            keys.size());
+        if (!keys.empty()) {
+            MasterMetricManager::instance().inc_batch_put_revoke_failures(
+                keys.size());
+        }
+        LOG(WARNING) << "Rejecting stale DFS allocation in BatchUpsertRevoke";
+        return std::vector<tl::expected<void, ErrorCode>>(
+            keys.size(), tl::make_unexpected(ErrorCode::INVALID_WRITE));
+    }
+
     ScopedVLogTimer timer(1, "BatchUpsertRevoke");
     const size_t total_keys = keys.size();
     timer.LogRequest("client_id=", client_id, ", keys_count=", total_keys);
@@ -927,7 +1326,7 @@ WrappedMasterService::BatchUpsertRevoke(const UUID& client_id,
         }
     }
 
-    if (failure_count == total_keys) {
+    if (failure_count != 0 && failure_count == total_keys) {
         MasterMetricManager::instance().inc_batch_put_revoke_failures(
             failure_count);
     } else if (failure_count != 0) {
@@ -1465,6 +1864,31 @@ tl::expected<bool, ErrorCode> WrappedMasterService::EvictDiskReplicaIfCurrent(
 }
 
 std::vector<tl::expected<void, ErrorCode>>
+WrappedMasterService::BatchInvalidateDfsBuckets(
+    const UUID& client_id,
+    const std::vector<DfsMissingBucketReport>& reports,
+    const std::string& tenant_id) {
+    ScopedVLogTimer timer(1, "BatchInvalidateDfsBuckets");
+    timer.LogRequest("client_id=", client_id,
+                     ", report_count=", reports.size());
+    auto results = WithRequestTenantBatch(
+        master_service_.IsTenantQuotaEnabled() ? std::string_view(tenant_id)
+                                               : TenantId::kDefaultValue,
+        reports.size(), [&](const TenantId& resolved_tenant_id) {
+            return master_service_.BatchInvalidateDfsBuckets(
+                client_id, reports, resolved_tenant_id);
+        });
+    size_t failure_count = 0;
+    for (const auto& result : results) {
+        if (!result.has_value()) ++failure_count;
+    }
+    timer.LogResponse("total=", results.size(),
+                      ", success=", results.size() - failure_count,
+                      ", failures=", failure_count);
+    return results;
+}
+
+std::vector<tl::expected<void, ErrorCode>>
 WrappedMasterService::BatchEvictDiskReplica(
     const UUID& client_id, const std::vector<std::string>& keys,
     const std::string& tenant_id, ReplicaType replica_type) {
@@ -1616,6 +2040,12 @@ tl::expected<PingResponse, ErrorCode> WrappedMasterService::Ping(
     return result;
 }
 
+tl::expected<void, ErrorCode> WrappedMasterService::ReportServiceMetrics(
+    const UUID& client_id, const ServiceMetricsSnapshot& snapshot) {
+    return MasterMetricManager::instance().ReportServiceMetrics(client_id,
+                                                                 snapshot);
+}
+
 tl::expected<std::string, ErrorCode> WrappedMasterService::ServiceReady() {
     return GetMooncakeStoreVersion();
 }
@@ -1694,6 +2124,30 @@ WrappedMasterService::GetTenantQuotaAllocatableCapacityBytes() {
     return quota->AllocatableCapacityBytes();
 }
 
+tl::expected<int64_t, ErrorCode>
+WrappedMasterService::SetDfsMaxBucketCount(int64_t new_max_bucket_count) {
+    return master_service_.SetDfsMaxBucketCount(new_max_bucket_count);
+}
+
+tl::expected<uint32_t, ErrorCode>
+WrappedMasterService::SetDfsHeartbeatInterval(uint32_t new_interval_seconds) {
+    return master_service_.SetDfsHeartbeatInterval(new_interval_seconds);
+}
+
+uint64_t WrappedMasterService::SetDfsBatchTimeoutFixedMs(
+    uint64_t new_timeout_ms) {
+    return master_service_.SetDfsBatchTimeoutFixedMs(new_timeout_ms);
+}
+
+tl::expected<uint8_t, ErrorCode> WrappedMasterService::SetDfsFilterMode(
+    uint8_t new_filter_mode) {
+    return master_service_.SetDfsFilterMode(new_filter_mode);
+}
+
+uint8_t WrappedMasterService::GetDfsFilterMode() const {
+    return master_service_.GetDfsFilterMode();
+}
+
 tl::expected<std::vector<std::string>, ErrorCode>
 WrappedMasterService::GetAllKeysForAdmin() {
     // Compatibility endpoint: /get_all_keys historically listed only the
@@ -1750,6 +2204,17 @@ WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
     return result;
 }
 
+tl::expected<UUID, ErrorCode> WrappedMasterService::GetDfsMasterEpoch() {
+    return master_service_.GetDfsMasterEpoch();
+}
+
+tl::expected<DfsBucketSnapshotResponse, ErrorCode>
+WrappedMasterService::GetDfsBucketSnapshot(
+    const UUID& client_id, const UUID& last_epoch, uint64_t last_version) {
+    ScopedVLogTimer timer(1, "GetDfsBucketSnapshot");
+    return master_service_.GetDfsBucketSnapshot(client_id, last_epoch,
+                                                 last_version);
+}
 tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "PollRemoveAll");
@@ -2074,6 +2539,11 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
                             &WrappedMasterService::ServiceReady>(
         &wrapped_master_service);
     RegisterPooledHandlers<
+        &WrappedMasterService::BatchExistKeyByReplicaType,
+        &WrappedMasterService::BatchInvalidateDfsBuckets,
+        &WrappedMasterService::GetDfsBucketSnapshot,
+        &WrappedMasterService::GetDfsMasterEpoch,
+        &WrappedMasterService::ReportServiceMetrics,
         &WrappedMasterService::ExistKey, &WrappedMasterService::ProbeKey,
         &WrappedMasterService::BatchQueryIp,
         &WrappedMasterService::BatchReplicaClear,
@@ -2084,6 +2554,10 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::PutRevoke, &WrappedMasterService::BatchPutStart,
         &WrappedMasterService::BatchPutEnd,
         &WrappedMasterService::BatchPutRevoke,
+        &WrappedMasterService::PutEndV2,
+        &WrappedMasterService::PutRevokeV2,
+        &WrappedMasterService::BatchPutEndV2,
+        &WrappedMasterService::BatchPutRevokeV2,
         &WrappedMasterService::UpsertStart, &WrappedMasterService::UpsertEnd,
         &WrappedMasterService::UpsertRevoke,
         &WrappedMasterService::BatchUpsertStart,

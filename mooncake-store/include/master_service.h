@@ -63,6 +63,21 @@
 
 namespace mooncake {
 
+// Atomically publishes a borrowed allocator pointer. Its unique_ptr owner is
+// kept stable for the lifetime of MasterService.
+template <typename T>
+class AtomicBorrowedPtr {
+   public:
+    T* get() const { return ptr_.load(std::memory_order_acquire); }
+    T* operator->() const { return get(); }
+    operator T*() const { return get(); }
+    void store(T* ptr) { ptr_.store(ptr, std::memory_order_release); }
+
+   private:
+    std::atomic<T*> ptr_{nullptr};
+};
+
+struct DistributedStorageConfig;
 class ShardAllocator;
 class DfsAllocatorInterface;
 class ImmutableBucketAllocator;
@@ -120,6 +135,15 @@ class MasterService {
     ~MasterService();
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
+    std::vector<TenantQuotaSnapshot> ListTenantQuotaSnapshots() const;
+    std::optional<TenantQuotaSnapshot> GetTenantQuotaSnapshot(
+        const TenantId& tenant_id) const;
+    tl::expected<TenantQuotaSnapshot, ErrorCode> UpsertTenantQuotaPolicy(
+        const TenantId& tenant_id, uint64_t requested_quota_bytes);
+    tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
+    DeleteTenantQuotaPolicy(const TenantId& tenant_id);
+    uint64_t GetTenantQuotaAllocatableCapacityBytes();
+    void RefreshDfsMetrics() const;
     // Whether requests name their tenant, which multi-tenancy turns on.
     bool IsTenantQuotaEnabled() const {
         return tenant_quota_policy_ != nullptr;
@@ -136,6 +160,39 @@ class MasterService {
     WeightMetadataStore::Result<void> ReleaseWeightRevisionLease(
         const ReleaseWeightRevisionLeaseRequest& request);
 
+    /**
+     * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
+     *
+     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
+     * @return the previous max_bucket_count on success.
+     */
+    tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
+        int64_t new_max_bucket_count);
+    tl::expected<uint32_t, ErrorCode> SetDfsHeartbeatInterval(
+        uint32_t new_interval_seconds);
+    uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
+
+    // 1 filters DFS allocation and existence checks; Get may still read DFS.
+    uint8_t GetDfsFilterMode() const {
+        return dfs_filter_mode_.load(std::memory_order_acquire);
+    }
+    tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+
+    bool UsesDfsBucketAllocator() const {
+        return bucket_allocator_.get() != nullptr;
+    }
+
+    /**
+     * @brief Test-only wrapper around BatchEvict / NoFBatchEvict so that
+     *        unit tests can drive a single eviction cycle synchronously
+     *        without standing up the periodic eviction thread.
+     */
+    void RunBatchEvictForTesting(double evict_ratio_target,
+                                 double evict_ratio_lowerbound);
+    void RunNoFBatchEvictForTesting(double evict_ratio_target,
+                                    double evict_ratio_lowerbound);
+    void RunDfsEvictionForTesting();
+    void ProcessInvalidatedDfsBucketsForTesting();
     WeightMetadataStore::Result<WeightResidencyOperation>
     StartWeightResidencyOperation(
         const StartWeightResidencyOperationRequest& request);
@@ -245,6 +302,13 @@ class MasterService {
 
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys, const TenantId& tenant_id);
+
+    // Read-only typed existence check. Unlike BatchExistKey, this does not
+    // grant object/group leases, update get/cache-hit metrics, or trigger
+    // promotion or dynamic replication.
+    std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyByReplicaType(
+        const std::vector<std::string>& keys, const TenantId& tenant_id,
+        ReplicaType replica_type);
 
     /**
      * @brief Point-in-time existence check that grants no read lease.
@@ -431,6 +495,21 @@ class MasterService {
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     /**
+     * @brief Batch variant of PutStart that keeps a batch's DFS entries
+     * contiguous.
+     *
+     * In BUCKET mode, when any key requests a DFS replica, the DFS space for the
+     * whole batch is reserved in a single allocator call before the per-key
+     * PutStart work, so concurrent batches cannot interleave inside a bucket.
+     * Keys whose PutStart subsequently fails have their reservation released.
+     */
+    std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
+    BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
+                  const TenantId& tenant_id,
+                  const std::vector<uint64_t>& slice_lengths,
+                  const ReplicateConfig& config);
+
+    /**
      * @brief Complete a put operation, replica_type indicates the type of
      * replica to complete (memory or disk)
      * @return ErrorCode::OK on success, ErrorCode::OBJECT_NOT_FOUND if not
@@ -438,6 +517,18 @@ class MasterService {
      */
     auto PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
                 const TenantId& tenant_id, ReplicaType replica_type)
+        -> tl::expected<void, ErrorCode>;
+
+    // Internal completion entry point. Carries the DFS allocation generation
+    // the writer owns (nullopt when the caller cannot supply one), which the
+    // public ObjectMeta does not: its wire schema stays unchanged so an older
+    // client keeps working against this master. Only the generation-fenced
+    // RPCs fill the optional in.
+    auto PutEndWithGeneration(const UUID& client_id,
+                              const ObjectMeta& object_meta,
+                              std::optional<uint64_t> dfs_generation,
+                              const TenantId& tenant_id,
+                              ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
 
     auto PutEnd(const UUID& client_id, const std::string& key,
@@ -459,6 +550,15 @@ class MasterService {
      */
     auto PutRevoke(const UUID& client_id, const std::string& key,
                    const TenantId& tenant_id, ReplicaType replica_type)
+        -> tl::expected<void, ErrorCode>;
+
+    // Generation-carrying counterpart of the above, for the V2 completion
+    // RPCs. See PutEndWithGeneration.
+    auto PutRevokeWithGeneration(const UUID& client_id,
+                                 const std::string& key,
+                                 std::optional<uint64_t> dfs_generation,
+                                 const TenantId& tenant_id,
+                                 ReplicaType replica_type)
         -> tl::expected<void, ErrorCode>;
 
     /**
@@ -579,6 +679,11 @@ class MasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const TenantId& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchInvalidateDfsBuckets(
+        const UUID& client_id,
+        const std::vector<DfsMissingBucketReport>& reports,
+        const TenantId& tenant_id);
 
     /**
      * @brief Start a copy operation
@@ -712,9 +817,10 @@ class MasterService {
     tl::expected<std::string, ErrorCode> GetFsdir() const;
 
     /**
-     * @brief Get storage backend configuration including eviction settings
+     * @brief Get storage backend configuration including eviction settings and
+     * DFS path.
      * @return GetStorageConfigResponse containing fsdir, enable_disk_eviction,
-     * and quota_bytes
+     * quota_bytes, and dfs_fsdir
      */
     tl::expected<GetStorageConfigResponse, ErrorCode> GetStorageConfig() const;
 
@@ -757,6 +863,12 @@ class MasterService {
      */
     auto OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading)
         -> tl::expected<std::vector<OffloadTaskItem>, ErrorCode>;
+
+    auto GetDfsBucketSnapshot(
+        const UUID& client_id, const UUID& last_epoch, uint64_t last_version)
+        -> tl::expected<DfsBucketSnapshotResponse, ErrorCode>;
+
+    UUID GetDfsMasterEpoch() const;
 
     /**
      * @brief Client polls whether master has requested a full SSD clear
@@ -1065,6 +1177,25 @@ class MasterService {
      * sequential calls are safe.
      */
     void StopHttpMetadataCleanup();
+
+   private:
+    struct DfsBatchReservation {
+        DistributedFSDescriptor descriptor;
+        // Allocator generations are retained in retired_dfs_allocators_, so
+        // this borrowed pointer remains valid until MasterService teardown.
+        DfsAllocatorInterface* source_allocator{nullptr};
+    };
+
+    auto PutStartInternal(
+        const UUID& client_id, const std::string& key, const TenantId& tenant_id,
+        uint64_t slice_length, const ReplicateConfig& config,
+        const std::optional<DfsBatchReservation>& preallocated_dfs,
+        bool skip_dfs_replica = false,
+        std::optional<ErrorCode> dfs_fallback_reason = std::nullopt,
+        std::optional<bool> dfs_allocation_allowed_snapshot = std::nullopt)
+        -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
+
+
 
    private:
     // Lifecycle wrapper around the restore implementation: performs the
@@ -1448,10 +1579,17 @@ class MasterService {
     // Allocate the physical replicas without changing object metadata.  This
     // is used by leased upserts to prove that replacement storage is available
     // before the old metadata is removed.
+    // `allow_dfs_only_fallback` lets a memory-segment exhaustion degrade to a
+    // DFS-only object instead of failing the write. It only applies when no
+    // MEMORY replica could be allocated at all; a partially satisfied memory
+    // request still fails as before. PutStart enables it, UpsertStart keeps the
+    // strict behaviour.
     auto AllocateReplicas(const std::string& key, uint64_t value_length,
                           const ReplicateConfig& config,
                           const std::string& writer_host_id,
-                          bool* dfs_allocation_failed = nullptr)
+                          bool* dfs_allocation_failed = nullptr,
+        const std::optional<DfsBatchReservation>& preallocated_dfs = std::nullopt,
+        bool skip_dfs_replica = false, bool allow_dfs_only_fallback = false)
         -> tl::expected<std::vector<Replica>, ErrorCode>;
 
     class MetadataAccessorRW;
@@ -1480,7 +1618,9 @@ class MasterService {
         const ResolvedSoftPinRequest& soft_pin_request,
         std::optional<std::chrono::system_clock::time_point>
             committed_soft_pin_timeout = std::nullopt,
-        bool* dfs_allocation_failed = nullptr)
+        bool* dfs_allocation_failed = nullptr,
+        const std::optional<DfsBatchReservation>& preallocated_dfs = std::nullopt,
+        bool skip_dfs_replica = false, bool allow_dfs_only_fallback = false)
         -> tl::expected<std::vector<Replica::Descriptor>, ErrorCode>;
 
     // What PutStart and UpsertStart settle before they take the key.
@@ -1527,20 +1667,62 @@ class MasterService {
     void CleanupInvalidMemoryReplicas(MetadataAccessorRW& accessor);
 
     // Discards the namespace's expired processing replicas and expired tasks.
+    std::unordered_map<std::string, DfsBatchReservation>
+    ReserveDfsSpaceForBatch(
+        const std::vector<std::string>& keys,
+        const std::vector<uint64_t>& value_lengths,
+        const std::vector<bool>& needs_dfs,
+        std::unordered_map<std::string, ErrorCode>& errors_out);
+
     void DiscardExpiredProcessingReplicas(
         const metadata::Namespace& ns,
         const std::chrono::system_clock::time_point& now);
     void FreeDfsReplicas(const std::string& key,
                          std::span<const Replica> replicas);
     void RunDfsEviction();
-    void RunShardDfsEviction();
+    void ProcessInvalidatedDfsBuckets();
+    // Whole-bucket eviction (BUCKET mode). Freeze reads as candidates pass
+    // validation, then remove replicas and bucket files after revalidation.
+    // Aborting eviction restores reads for the matching replica generations.
     void RunBucketDfsEviction();
+    void RunLowUtilizationDfsEviction();
+    bool RunBucketDfsEvictionInternal(
+        bool force_one,
+        std::optional<int64_t> invalidated_bucket_id = std::nullopt,
+        double low_utilization_threshold = -1.0,
+        int low_utilization_eviction_limit = -1,
+        int low_utilization_attempt_limit = -1);
+    bool TryRecoverDfsSpaceAfterAllocationFailure();
+    tl::expected<bool, ErrorCode> IsDfsBucketDataFilePresent(
+        int64_t bucket_id) const;
+    // Shard-mode per-key eviction (unchanged behaviour).
+    void RunShardDfsEviction();
+    enum class DfsInitResult {
+        kInitialized,
+        kDisabled,
+        kRetryableFailure,
+        kPermanentFailure,
+    };
+    // Rebuilds allocator state from bucket metadata and, when
+    // `rebuild_metadata` is true, re-registers the recovered DFS replicas as
+    // COMPLETE so a restarted master can serve them. Recovery always runs,
+    // including retry initialization and snapshot mode, because allocator
+    // state is required before allocation, free, or eviction can proceed.
+    void RestoreRecoveredDfsReplicas(bool rebuild_metadata);
+    bool PrepareDfsRootForInitialization(
+        const DistributedStorageConfig& dfs_config);
+    DfsInitResult InitDfsAllocatorFromEnvironment(
+        const MasterServiceConfig& config);
+    void DfsAllocatorRetryThreadFunc();
+    bool InitializeDfsRootGuard(const std::string& root,
+                                const std::string& identity);
+    bool RecoverDfsRootAfterReplacement(const std::string& root,
+                                        const std::string& identity);
+    size_t DropDfsReplicasAfterRootReplacement();
+    void ReconcileDfsRootFiles();
     void InitKvcsDfsEviction();
     void RefreshKvcsDfsUsage();
     void RunKvcsDfsEviction(const DfsUsageSnapshot& usage);
-    bool RunBucketDfsEvictionInternal(bool force_one);
-    bool TryRecoverDfsSpaceAfterAllocationFailure();
-    void InitDfsAllocatorFromEnvironment(const MasterServiceConfig& config);
     /**
      * @brief Helper to release space of expired discarded replicas.
      * @return Number of released objects that have memory replicas
@@ -1550,6 +1732,7 @@ class MasterService {
 
     // Eviction thread function
     void EvictionThreadFunc();
+    void DfsEvictionThreadFunc();
     void NofHeartbeatThreadFunc();
     bool TryUnmountNoFSegmentByHeartbeat(
         const MountedNoFSegmentSnapshot& snapshot,
@@ -1651,9 +1834,13 @@ class MasterService {
 
     // Eviction thread related members
     std::thread eviction_thread_;
+    std::thread dfs_eviction_thread_;
     std::atomic<bool> eviction_running_{false};
     static constexpr uint64_t kEvictionThreadSleepMs =
         10;  // 10 ms sleep between eviction checks
+
+    std::mutex invalidated_dfs_buckets_mutex_;
+    std::unordered_set<int64_t> invalidated_dfs_buckets_;
 
     // Task cleanup thread related members
     std::thread task_cleanup_thread_;
@@ -2032,6 +2219,8 @@ class MasterService {
 
     // cluster id for persistent sub directory
     const std::string cluster_id_;
+    // Persisted identity token for the configured DFS root.
+    std::string dfs_root_identity_;
     // root filesystem directory for persistent storage
     const std::string root_fs_dir_;
     // storage backend eviction configuration
@@ -2070,7 +2259,67 @@ class MasterService {
     void cleanupHttpMetadata(const std::string& segment_name);
 
     bool use_disk_replica_{false};
-    bool enable_dfs_{false};
+    std::atomic<bool> enable_dfs_{false};
+    std::atomic<uint8_t> dfs_filter_mode_{0};
+    bool enable_dfs_bucket_recovery_{false};
+    bool dfs_restore_from_bucket_metadata_{true};
+    double dfs_bucket_low_utilization_threshold_{0.05};
+    int dfs_bucket_low_utilization_evictions_per_tick_{1};
+    int dfs_bucket_low_utilization_attempts_per_tick_{8};
+    int dfs_eviction_concurrency_{8};
+    // Chosen by configuration at startup: ShardAllocator (SHARD, the
+    // default) or ImmutableBucketAllocator (BUCKET). The master only ever talks
+    // to it through DfsAllocatorInterface.
+    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_owner_;
+    // Allocators replaced after a DFS root generation change remain alive
+    // until service shutdown. Some maintenance paths borrow allocator pointers
+    // without master_state_mutex_; retirement makes the old object inert, while
+    // retaining ownership prevents those already-running paths from observing
+    // a dangling pointer.
+    std::vector<std::unique_ptr<DfsAllocatorInterface>> retired_dfs_allocators_;
+    AtomicBorrowedPtr<DfsAllocatorInterface> dfs_allocator_;
+    // Non-owning downcast of dfs_allocator_, set only in BUCKET mode. Used for
+    // the bucket-specific lifecycle calls (MarkCommitted, two-phase eviction,
+    // recovery, deferred metadata flush) that are not part of the common
+    // interface.
+    std::atomic<uint32_t> dfs_heartbeat_interval_seconds_{30};
+    std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_{
+        kDefaultDfsBatchTimeoutFixedMs};
+    mutable std::mutex dfs_epoch_mutex_;
+    UUID dfs_snapshot_epoch_{};
+    AtomicBorrowedPtr<ImmutableBucketAllocator> bucket_allocator_;
+    std::atomic<bool> dfs_retry_running_{false};
+    std::atomic<bool> dfs_retry_needed_{false};
+    std::thread dfs_retry_thread_;
+    std::mutex dfs_retry_mutex_;
+    std::condition_variable dfs_retry_cv_;
+    std::mutex dfs_root_guard_mutex_;
+    std::string dfs_root_guard_path_;
+    std::string dfs_root_guard_identity_;
+    uint64_t dfs_root_guard_device_{0};
+    uint64_t dfs_root_guard_inode_{0};
+    bool dfs_root_guard_ready_{false};
+    bool dfs_root_recovery_needed_{false};
+    bool dfs_root_replacement_lost_data_{false};
+    std::atomic<bool> dfs_root_recovery_in_progress_{false};
+    // Test-only synchronization point after slow recovery preparation and
+    // before the short snapshot commit barrier.
+    std::function<void()> dfs_root_recovery_before_commit_hook_;
+    // Test-only synchronization point after a batch reservation and before
+    // any per-key metadata insertion.
+    std::function<void()> dfs_batch_reservation_hook_;
+    // Test boundary after per-key validation, before logical bucket commit.
+    std::function<void()> dfs_bucket_after_validation_hook_;
+    // Test-only fault injection for the root stat call. A non-zero value is
+    // treated as the errno from a failed stat; zero uses the real filesystem.
+    std::atomic<int> dfs_root_stat_error_for_testing_{0};
+    std::chrono::seconds dfs_root_guard_interval_{5};
+    std::chrono::seconds dfs_health_probe_ttl_{3600};
+    std::chrono::seconds dfs_health_probe_cleanup_interval_{7200};
+    std::chrono::steady_clock::time_point next_dfs_health_probe_cleanup_{};
+    // Legacy probes in the DFS root are scanned only once per master lifetime,
+    // after the first full cleanup interval has elapsed.
+    bool dfs_health_probe_initial_scan_pending_{true};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};
@@ -2079,12 +2328,7 @@ class MasterService {
     double dfs_kvcs_eviction_low_watermark_{0.7};
     mutable std::mutex dfs_kvcs_usage_mutex_;
     DfsUsageSnapshot dfs_kvcs_usage_;
-    std::unique_ptr<DfsAllocatorInterface> dfs_allocator_;
     ShardAllocator* shard_allocator_{nullptr};
-    ImmutableBucketAllocator* bucket_allocator_{nullptr};
-    // Serializes allocation-failure recovery so concurrent writers can reuse
-    // capacity made available by the first recovery instead of each evicting
-    // a different frozen bucket.
     std::mutex dfs_bucket_recovery_mutex_;
 
     // Segment management
@@ -2382,7 +2626,24 @@ class MasterService {
     std::vector<Replica::Descriptor> GetReadableReplicaDescriptors(
         const ObjectMetadata& metadata) const;
     bool IsReplicaReadable(const Replica& replica) const;
+    bool IsReplicaReadableForGet(const Replica& replica) const;
     bool HasReadableReplica(const ObjectMetadata& metadata) const;
+
+    // Rejects a DFS PutEnd/PutRevoke whose allocation generation no longer
+    // matches the one published under the key. Returns the error to report, or
+    // nullopt when the completion may proceed.
+    //
+    // The object is replaced as a whole, so a matching DFS replica means the
+    // key is still the one this writer started. When another allocation's DFS
+    // replica is published instead, the write was superseded and is rejected.
+    // With no DFS replica at all the two completions differ: a revoke matches
+    // nothing and is a no-op, which keeps a retried revoke from turning into an
+    // error; an end still rewrites the successor's checksum, grants it a lease
+    // and publishes a stored event, so it is rejected.
+    std::optional<ErrorCode> RejectStaleDfsCompletion(
+        const ObjectMetadata& metadata, std::string_view key,
+        std::optional<uint64_t> dfs_generation, ReplicaType replica_type,
+        bool missing_dfs_replica_is_noop, std::string_view action) const;
     bool IsEvictableMemoryReplica(const Replica& replica) const;
 
     /**
@@ -2411,6 +2672,160 @@ class MasterService {
     std::vector<Replica::Descriptor> BuildRemainingReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::function<bool(const Replica&)>& should_remove) const;
+
+    // Persistent worker pool for parallel per-key DFS bucket eviction
+    // validation and metadata erasure, sharded by ObjectRoute::StripeIndex.
+    class DfsEvictionWorkerPool {
+       public:
+        ~DfsEvictionWorkerPool() { Stop(); }
+
+        void Start(size_t worker_count) {
+            if (worker_count <= 1) return;
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stop_ || !workers_.empty()) return;
+            }
+            std::vector<std::thread> created;
+            created.reserve(worker_count);
+            try {
+                for (size_t i = 0; i < worker_count; ++i) {
+                    created.emplace_back(&DfsEvictionWorkerPool::WorkerLoop,
+                                         this, i);
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = true;
+                }
+                work_cv_.notify_all();
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stop_ = false;
+                }
+                LOG(ERROR) << "Failed to start DFS eviction worker pool "
+                              "(requested="
+                           << worker_count << ", created=" << created.size()
+                           << "); falling back to inline eviction";
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_) {
+                for (auto& worker : created) {
+                    if (worker.joinable()) worker.join();
+                }
+                return;
+            }
+            workers_ = std::move(created);
+            worker_count_.store(workers_.size(), std::memory_order_release);
+        }
+
+        void Stop() {
+            std::lock_guard<std::mutex> dispatch_lock(dispatch_mutex_);
+            std::vector<std::thread> to_join;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stop_ = true;
+                worker_count_.store(0, std::memory_order_release);
+                to_join.swap(workers_);
+            }
+            work_cv_.notify_all();
+            for (auto& worker : to_join) {
+                if (worker.joinable()) worker.join();
+            }
+        }
+
+        size_t WorkerCount() const noexcept {
+            return worker_count_.load(std::memory_order_acquire);
+        }
+
+        uint64_t ParallelRunCount() const noexcept {
+            return parallel_runs_.load(std::memory_order_acquire);
+        }
+
+        template <typename Fn>
+        bool Run(size_t expected_workers, Fn&& fn) {
+            // Non-blocking try_lock: forced eviction during allocation failure
+            // falls back to inline execution rather than queueing behind a
+            // background eviction pass.
+            std::unique_lock<std::mutex> dispatch_lock(dispatch_mutex_,
+                                                       std::try_to_lock);
+            if (!dispatch_lock.owns_lock()) return false;
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (stop_ || workers_.empty() ||
+                workers_.size() != expected_workers) {
+                return false;
+            }
+            parallel_runs_.fetch_add(1, std::memory_order_relaxed);
+            task_fn_ = [](void* ctx, size_t wid) {
+                (*static_cast<std::remove_reference_t<Fn>*>(ctx))(wid);
+            };
+            task_ctx_ = std::addressof(fn);
+            remaining_workers_.store(workers_.size(),
+                                     std::memory_order_release);
+            ++task_epoch_;
+            work_cv_.notify_all();
+            done_cv_.wait(lock, [this] {
+                return remaining_workers_.load(std::memory_order_acquire) == 0;
+            });
+            task_fn_ = nullptr;
+            task_ctx_ = nullptr;
+            return true;
+        }
+
+       private:
+        void WorkerLoop(size_t worker_id) {
+            uint64_t seen_epoch = 0;
+            while (true) {
+                void (*fn)(void*, size_t) = nullptr;
+                void* ctx = nullptr;
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    work_cv_.wait(lock, [this, seen_epoch] {
+                        return stop_ || task_epoch_ != seen_epoch;
+                    });
+                    if (stop_) break;
+                    seen_epoch = task_epoch_;
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                }
+                if (fn != nullptr) {
+                    try {
+                        fn(ctx, worker_id);
+                    } catch (const std::exception& e) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught exception: " << e.what();
+                    } catch (...) {
+                        LOG(ERROR) << "DFS eviction worker " << worker_id
+                                   << " caught unknown exception";
+                    }
+                }
+                if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) ==
+                    1) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    done_cv_.notify_one();
+                }
+            }
+        }
+
+        std::mutex dispatch_mutex_;
+        std::mutex mutex_;
+        std::condition_variable work_cv_;
+        std::condition_variable done_cv_;
+        std::vector<std::thread> workers_;
+        std::atomic<size_t> worker_count_{0};
+        std::atomic<uint64_t> parallel_runs_{0};
+        bool stop_{false};
+        uint64_t task_epoch_{0};
+        std::atomic<size_t> remaining_workers_{0};
+        void (*task_fn_)(void*, size_t){nullptr};
+        void* task_ctx_{nullptr};
+    };
+
+    DfsEvictionWorkerPool dfs_eviction_worker_pool_;
 };
 
 }  // namespace mooncake

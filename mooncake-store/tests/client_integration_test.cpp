@@ -1418,10 +1418,10 @@ TEST_F(ClientIntegrationTest, BatchGetChecksLeasesWithPreferredNode) {
         SCOPED_TRACE(group_by_target);
         memset(expired_dst, 0, value.size() * 2);
         const auto results = test_client_->BatchGet(
-            keys, query_results, destinations, group_by_target);
+            keys, query_results, destinations, false, nullptr, group_by_target);
         ASSERT_EQ(results.size(), keys.size());
         ASSERT_FALSE(results[0].has_value());
-        EXPECT_EQ(results[0].error(), ErrorCode::LEASE_EXPIRED);
+        EXPECT_EQ(results[0].error(), ErrorCode::BATCH_GET_LEASE_EXPIRED);
         EXPECT_TRUE(results[1].has_value());
         ASSERT_FALSE(results[2].has_value());
         EXPECT_EQ(results[2].error(), ErrorCode::INVALID_PARAMS);
@@ -1458,7 +1458,7 @@ TEST_F(ClientIntegrationTest, BatchGetPreservesTransferErrorWithExpiredLease) {
     for (bool group_by_target : {false, true}) {
         SCOPED_TRACE(group_by_target);
         const auto results = test_client_->BatchGet(
-            {key}, query_results, destinations, group_by_target);
+            {key}, query_results, destinations, false, nullptr, group_by_target);
         ASSERT_EQ(results.size(), 1);
         ASSERT_FALSE(results[0].has_value());
         EXPECT_EQ(results[0].error(), ErrorCode::TRANSFER_FAIL);
@@ -1598,6 +1598,18 @@ TEST_F(ClientIntegrationTest, BatchIsExistOperations) {
             << "BatchIsExist failed for key " << keys[i];
         ASSERT_FALSE(exist_results[i].value())
             << "Key " << keys[i] << " should not exist";
+    }
+
+    auto memory_exist_results = test_client_->BatchIsExistByReplicaType(
+        keys, ReplicaType::MEMORY);
+    ASSERT_EQ(keys.size(), memory_exist_results.size());
+    for (int i = 0; i < batch_size / 2; i++) {
+        ASSERT_TRUE(memory_exist_results[i].has_value());
+        EXPECT_TRUE(memory_exist_results[i].value());
+    }
+    for (int i = batch_size / 2; i < batch_size; i++) {
+        ASSERT_TRUE(memory_exist_results[i].has_value());
+        EXPECT_FALSE(memory_exist_results[i].value());
     }
 
     // Test with empty keys vector

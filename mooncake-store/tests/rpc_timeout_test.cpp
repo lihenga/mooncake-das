@@ -45,7 +45,7 @@ namespace {
 class RpcTimeoutEnvTest : public ::testing::Test {
    protected:
     void SetUp() override {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (const char* value = std::getenv(names_[i])) {
                 original_[i] = value;
             }
@@ -57,7 +57,7 @@ class RpcTimeoutEnvTest : public ::testing::Test {
     }
 
     void TearDown() override {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 5; ++i) {
             if (original_[i].has_value()) {
                 EXPECT_EQ(setenv(names_[i], original_[i]->c_str(), 1), 0);
             } else {
@@ -67,8 +67,9 @@ class RpcTimeoutEnvTest : public ::testing::Test {
     }
 
     static constexpr const char* names_[] = {
-        "MC_RPC_TIMEOUT_MS", "MC_RPC_CONNECT_TIMEOUT_MS", "MC_RPC_PROTOCOL"};
-    std::optional<std::string> original_[3];
+        "MC_RPC_TIMEOUT_MS", "MC_RPC_CONNECT_TIMEOUT_MS", "MC_RPC_PROTOCOL",
+        "MC_RPC_CONNECT_RETRY_COUNT", "MC_RPC_RECONNECT_WAIT_MS"};
+    std::optional<std::string> original_[5];
 };
 
 // A TCP listener on 127.0.0.1 that accepts connections but never replies.
@@ -203,7 +204,7 @@ TEST_F(RpcTimeoutEnvTest, TeardownDrainsInFlightTimeoutRequests) {
 // peer. Bind an ephemeral loopback port without listening on it so connection
 // attempts are rejected deterministically while the port remains reserved by
 // this test.
-TEST(RpcTimeoutTest, HaControlPolicyPreservesForegroundRetryPolicy) {
+TEST_F(RpcTimeoutEnvTest, AllMasterPoolsUseBoundedConnectionPolicy) {
     int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     ASSERT_GE(probe_fd, 0) << "failed to create probe socket";
 
@@ -225,8 +226,8 @@ TEST(RpcTimeoutTest, HaControlPolicyPreservesForegroundRetryPolicy) {
 
     MasterClient client(generate_uuid());
 
-    // Initialization keeps the normal retry policy. With an immediately
-    // refused endpoint, its three one-second retry waits are observable.
+    // All Master pools default to fast-fail. The outer recovery loops own
+    // retries, including before HA mode is enabled.
     const auto initial_start = std::chrono::steady_clock::now();
     const auto initial_rc = client.Connect("127.0.0.1:" + std::to_string(port));
     const auto initial_elapsed =
@@ -242,8 +243,8 @@ TEST(RpcTimeoutTest, HaControlPolicyPreservesForegroundRetryPolicy) {
                              std::chrono::steady_clock::now() - start)
                              .count();
 
-    // A foreground request still uses the original resilient pool even after
-    // the HA control policy has been enabled.
+    // The foreground pool remains separate and uses the same bounded default
+    // after the HA control policy has been enabled.
     const auto foreground_start = std::chrono::steady_clock::now();
     const auto foreground_rc = client.GetStorageConfig();
     const auto foreground_elapsed =
@@ -255,19 +256,19 @@ TEST(RpcTimeoutTest, HaControlPolicyPreservesForegroundRetryPolicy) {
     EXPECT_EQ(::close(probe_fd), 0);
 
     EXPECT_EQ(initial_rc, ErrorCode::RPC_FAIL);
-    EXPECT_GE(initial_elapsed, 2500)
-        << "initial connection unexpectedly lost its retry resilience";
+    EXPECT_LT(initial_elapsed, 750)
+        << "initial connection retried internally for " << initial_elapsed << "ms";
     EXPECT_EQ(rc, ErrorCode::RPC_FAIL);
     EXPECT_LT(elapsed, 750)
         << "HA readiness probe retried a failed leader internally for "
         << elapsed << "ms";
     ASSERT_FALSE(foreground_rc.has_value());
     EXPECT_EQ(foreground_rc.error(), ErrorCode::RPC_FAIL);
-    EXPECT_GE(foreground_elapsed, 2500)
-        << "foreground RPC unexpectedly inherited the HA fast-fail policy";
+    EXPECT_LT(foreground_elapsed, 750)
+        << "foreground RPC retried internally for " << foreground_elapsed << "ms";
 }
 
-TEST(RpcTimeoutTest, FailedCandidateProbeDoesNotRetargetHeartbeat) {
+TEST_F(RpcTimeoutEnvTest, FailedCandidateProbeDoesNotRetargetHeartbeat) {
     testing::InProcMaster confirmed_leader;
     ASSERT_TRUE(confirmed_leader.Start(InProcMasterConfigBuilder().build()));
 
@@ -313,55 +314,69 @@ TEST_F(RpcTimeoutEnvTest, TimeoutEnvOverridesAreOptIn) {
             std::chrono::seconds(30)};
     };
 
-    ::unsetenv("MC_RPC_TIMEOUT_MS");
-    ::unsetenv("MC_RPC_CONNECT_TIMEOUT_MS");
-
-    auto non_ha_config = detail::MakeMasterRpcClientPoolConfig();
-    EXPECT_EQ(non_ha_config.connect_retry_count, 3u);
-    EXPECT_EQ(non_ha_config.reconnect_wait_time,
-              std::chrono::milliseconds(1000));
-    EXPECT_EQ(non_ha_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(30));
-
-    auto ha_config = detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
-    EXPECT_EQ(ha_config.connect_retry_count, 0u);
-    EXPECT_EQ(ha_config.reconnect_wait_time, std::chrono::milliseconds(0));
-    EXPECT_EQ(ha_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(1));
-
+    // Absent overrides preserve the offload caller's policy, while every
+    // Master pool uses the selected L4 bounded connection defaults.
     StubClientConfig defaults;
     detail::ApplyRpcTimeoutOverrides(defaults,
                                      RpcTimeoutConfig::FromEnvironment());
     EXPECT_EQ(defaults.request_timeout_duration, std::chrono::seconds(30));
     EXPECT_EQ(defaults.connect_timeout_duration, std::chrono::seconds(30));
+
     const auto original_master_config = detail::MakeMasterRpcClientPoolConfig();
+    auto master_config = original_master_config;
+    EXPECT_EQ(master_config.connect_retry_count, 0u);
+    EXPECT_EQ(master_config.reconnect_wait_time, std::chrono::milliseconds(0));
+    EXPECT_EQ(master_config.client_config.connect_timeout_duration,
+              std::chrono::seconds(1));
+    EXPECT_EQ(master_config.client_config.request_timeout_duration,
+              std::chrono::seconds(30));
+    auto ha_config = detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+    EXPECT_EQ(ha_config.connect_retry_count, 0u);
+    EXPECT_EQ(ha_config.reconnect_wait_time, std::chrono::milliseconds(0));
+    EXPECT_EQ(ha_config.client_config.connect_timeout_duration,
+              std::chrono::seconds(1));
+    EXPECT_EQ(ha_config.client_config.request_timeout_duration,
+              std::chrono::seconds(30));
 
-    ASSERT_EQ(::setenv("MC_RPC_TIMEOUT_MS", "1500", /*overwrite=*/1), 0);
-    ASSERT_EQ(::setenv("MC_RPC_CONNECT_TIMEOUT_MS", "1500", /*overwrite=*/1),
-              0);
+    ASSERT_EQ(setenv("MC_RPC_CONNECT_RETRY_COUNT", "3", 1), 0);
+    ASSERT_EQ(setenv("MC_RPC_RECONNECT_WAIT_MS", "250", 1), 0);
+    master_config = detail::MakeMasterRpcClientPoolConfig();
+    EXPECT_EQ(master_config.connect_retry_count, 3u);
+    EXPECT_EQ(master_config.reconnect_wait_time, std::chrono::milliseconds(250));
+    auto ha_overridden_config =
+        detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+    EXPECT_EQ(ha_overridden_config.connect_retry_count, 3u);
+    EXPECT_EQ(ha_overridden_config.reconnect_wait_time,
+              std::chrono::milliseconds(250));
 
+    ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "1500", 1), 0);
+    ASSERT_EQ(setenv("MC_RPC_CONNECT_TIMEOUT_MS", "1000", 1), 0);
     StubClientConfig overridden;
     detail::ApplyRpcTimeoutOverrides(overridden,
                                      RpcTimeoutConfig::FromEnvironment());
     EXPECT_EQ(overridden.request_timeout_duration,
               std::chrono::milliseconds(1500));
     EXPECT_EQ(overridden.connect_timeout_duration,
-              std::chrono::milliseconds(1500));
-
-    // The master pool is built from the same helper, so it sees them too.
-    auto master_config =
-        detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+              std::chrono::milliseconds(1000));
+    master_config = detail::MakeMasterRpcClientPoolConfig();
     EXPECT_EQ(master_config.client_config.request_timeout_duration,
               std::chrono::milliseconds(1500));
-    EXPECT_EQ(master_config.connect_retry_count, 0u);
-    EXPECT_EQ(master_config.reconnect_wait_time, std::chrono::milliseconds(0));
     EXPECT_EQ(master_config.client_config.connect_timeout_duration,
+              std::chrono::milliseconds(1000));
+    EXPECT_EQ(master_config.connect_retry_count, 3u);
+    EXPECT_EQ(master_config.reconnect_wait_time, std::chrono::milliseconds(250));
+    ha_overridden_config =
+        detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true);
+    EXPECT_EQ(ha_overridden_config.client_config.request_timeout_duration,
               std::chrono::milliseconds(1500));
+    EXPECT_EQ(ha_overridden_config.client_config.connect_timeout_duration,
+              std::chrono::milliseconds(1000));
     EXPECT_EQ(original_master_config.client_config.request_timeout_duration,
               std::chrono::seconds(30));
     EXPECT_EQ(original_master_config.client_config.connect_timeout_duration,
-              std::chrono::seconds(30));
+              std::chrono::seconds(1));
 }
+
 
 TEST_F(RpcTimeoutEnvTest, OverridesPreserveCallerPolicyAndUseResolvedValues) {
     struct StubClientConfig {
@@ -375,7 +390,6 @@ TEST_F(RpcTimeoutEnvTest, OverridesPreserveCallerPolicyAndUseResolvedValues) {
               std::chrono::milliseconds(7000));
     EXPECT_EQ(defaults.connect_timeout_duration,
               std::chrono::milliseconds(1000));
-
     // The helper must apply this snapshot, not re-read the environment.
     ASSERT_EQ(setenv("MC_RPC_TIMEOUT_MS", "9999", 1), 0);
     ASSERT_EQ(setenv("MC_RPC_CONNECT_TIMEOUT_MS", "9999", 1), 0);

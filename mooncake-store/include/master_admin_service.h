@@ -114,6 +114,20 @@ class MasterAdminServer {
                                  coro_http::coro_http_response& resp);
     void HandleRemoveAll(coro_http::coro_http_request& req,
                          coro_http::coro_http_response& resp);
+    void HandleSetDfsMaxBucketCount(coro_http::coro_http_request& req,
+                                    coro_http::coro_http_response& resp);
+    void HandleSetDfsHeartbeatInterval(coro_http::coro_http_request& req,
+                                       coro_http::coro_http_response& resp);
+    void HandleSetDfsBatchTimeoutFixedMs(coro_http::coro_http_request& req,
+                                         coro_http::coro_http_response& resp);
+    void HandleGetDfsFilterMode(coro_http::coro_http_request& req,
+                                coro_http::coro_http_response& resp);
+    void HandleSetDfsFilterMode(coro_http::coro_http_request& req,
+                                coro_http::coro_http_response& resp);
+    void HandleGetLogging(coro_http::coro_http_request& req,
+                          coro_http::coro_http_response& resp);
+    void HandleUpdateLogging(coro_http::coro_http_request& req,
+                             coro_http::coro_http_response& resp);
 
     void HandleSoftPin(coro_http::coro_http_request& req,
                        coro_http::coro_http_response& resp, bool unpin);

@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -257,6 +258,13 @@ class ClientRequester {
 };
 
 // Python-specific wrapper class for client interface
+struct GetSessionStartResult {
+    std::vector<int> codes;
+    std::vector<std::string> sources;
+    // True only when every key successfully selected a MEMORY replica.
+    bool all_memory = false;
+};
+
 class PyClient {
    public:
     // Request-scoped cache of fresh batch_query() results that can be reused by
@@ -348,7 +356,9 @@ class PyClient {
         const std::string &ssd_offload_path = "",
         const std::string &tenant_id = "default",
         bool enable_client_http_server = false,
-        int client_http_port = DEFAULT_CLIENT_HTTP_PORT) = 0;
+        int client_http_port = DEFAULT_CLIENT_HTTP_PORT,
+        bool enable_dfs_prefetch = true,
+        bool enable_embedded_master = false) = 0;
 
     virtual int setup_dummy(size_t mem_pool_size, size_t local_buffer_size,
                             const std::string &server_address,
@@ -458,6 +468,51 @@ class PyClient {
         return std::vector<int>(
             keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
     }
+
+    // Refresh leases for already-active get sessions without starting a new
+    // session or discarding its session-local object cache.
+    virtual std::vector<int> batch_get_session_refresh(
+        const std::vector<std::string> &keys) {
+        return std::vector<int>(
+            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+
+    virtual GetSessionStartResult
+    batch_get_session_start_with_sources(const std::vector<std::string> &keys) {
+        return {batch_get_session_start(keys),
+                std::vector<std::string>(keys.size(), "unknown"), false};
+    }
+
+    // Inspect caller-owned get sessions without querying Master or changing
+    // their selected replicas and prefetched buffers.
+    virtual bool all_get_sessions_memory(
+        const std::vector<std::string> & /*keys*/) const {
+        return false;
+    }
+
+    // Read DFS session objects into Mooncake's dedicated prefetch arena
+    // without copying them to caller buffers. Non-DFS keys succeed without
+    // preloading; a later batch_get_into_multi_buffer_ranges() call remains
+    // authoritative.
+    virtual std::vector<int> batch_get_session_prefetch(
+        const std::vector<std::string> &keys) {
+        return std::vector<int>(
+            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    }
+
+    // Whether batch_get_session_prefetch() has a staging arena for DFS reads.
+    virtual bool dfs_prefetch_arena_available() const { return false; }
+
+    // Startup-only: disable DFS prefetch for future requests. The caller must
+    // serialize this with session creation before request traffic. This does
+    // not release the unified buffer. Unsupported clients must return false.
+    virtual bool disable_dfs_prefetch() { return false; }
+
+    virtual std::string dfs_prefetch_arena_status() const {
+        return "unsupported";
+    }
+
+    virtual void record_prefetched_tokens(uint64_t /*tokens*/) {}
 
     virtual std::vector<int> batch_get_into_multi_buffer_ranges(
         const std::vector<std::string> &keys,
@@ -642,6 +697,34 @@ class PyClient {
     virtual int tearDownAll() = 0;
 
     virtual int health_check() = 0;
+
+    // Embedded clients can export the same snapshot as their HTTP /metrics.
+    // No snapshot is available before setup or when local metrics are disabled.
+    virtual std::optional<std::string> get_client_metrics() {
+        return std::nullopt;
+    }
+
+    // DFS health/policy control. The probe result is
+    // [read_error_code, write_error_code, backend_ready].
+    virtual int probe_dfs_read() {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual int probe_dfs_write() {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual std::vector<int> probe_dfs_health() {
+        const int read_error = probe_dfs_read();
+        const int write_error = probe_dfs_write();
+        return {read_error, write_error,
+                read_error == 0 || write_error == 0 ? 1 : 0};
+    }
+    virtual int set_dfs_access_policy(bool /*allow_read*/,
+                                      bool /*allow_write*/) {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
+    virtual int set_service_endpoint(const std::string& /*endpoint*/) {
+        return toInt(ErrorCode::NOT_SUPPORTED);
+    }
 
     virtual tl::expected<UUID, ErrorCode> create_copy_task(
         const std::string &key, const std::vector<std::string> &targets) = 0;

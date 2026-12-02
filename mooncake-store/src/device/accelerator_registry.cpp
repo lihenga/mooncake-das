@@ -1,3 +1,7 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #include "device/accelerator_registry.h"
 
 #include <atomic>
@@ -9,7 +13,8 @@ namespace mooncake {
 namespace device {
 
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA) || \
-    defined(USE_HYGON) || defined(USE_COREX) || defined(USE_SUPA)
+    defined(USE_COREX) || defined(USE_SUPA) || \
+    (defined(USE_HYGON) && !defined(USE_HIP))
 void EnsureCudaLikeAcceleratorDeviceLinked();
 #endif
 #if defined(USE_XPU)
@@ -100,7 +105,8 @@ void RegisterStaticAcceleratorDevice(const AcceleratorDevice& device) {
 
 const AcceleratorRegistry& GetAcceleratorRegistry() {
 #if defined(USE_CUDA) || defined(USE_MUSA) || defined(USE_MACA) || \
-    defined(USE_HYGON) || defined(USE_COREX) || defined(USE_SUPA)
+    defined(USE_COREX) || defined(USE_SUPA) || \
+    (defined(USE_HYGON) && !defined(USE_HIP))
     EnsureCudaLikeAcceleratorDeviceLinked();
 #endif
 #if defined(USE_XPU)

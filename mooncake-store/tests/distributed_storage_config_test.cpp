@@ -54,6 +54,10 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar shard_count{"MOONCAKE_DFS_SHARD_COUNT"};
     ScopedEnvVar shard_capacity{"MOONCAKE_DFS_SHARD_CAPACITY"};
     ScopedEnvVar alignment{"MOONCAKE_DFS_ALIGNMENT"};
+    ScopedEnvVar bucket_batch_alignment{
+        "MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT"};
+    ScopedEnvVar posix_write_context{
+        "MOONCAKE_DFS_POSIX_WRITE_CONTEXT_ENABLED"};
     ScopedEnvVar single_tenant{"MOONCAKE_DFS_SINGLE_TENANT"};
     ScopedEnvVar eviction_enabled{"MOONCAKE_DFS_EVICTION_ENABLED"};
     ScopedEnvVar eviction_high_watermark{
@@ -62,6 +66,32 @@ struct DistributedStorageEnvironment {
     ScopedEnvVar deferred_free_seconds{"MOONCAKE_DFS_DEFERRED_FREE_SECONDS"};
     ScopedEnvVar eviction_check_interval{
         "MOONCAKE_DFS_EVICTION_CHECK_INTERVAL"};
+    ScopedEnvVar allocator_type{"MOONCAKE_DFS_ALLOCATOR_TYPE"};
+    ScopedEnvVar allocator{"MOONCAKE_DFS_ALLOCATOR"};
+    ScopedEnvVar bucket_capacity{"MOONCAKE_DFS_BUCKET_CAPACITY"};
+    ScopedEnvVar max_bucket_count{"MOONCAKE_DFS_MAX_BUCKET_COUNT"};
+    ScopedEnvVar low_utilization_threshold{
+        "MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_THRESHOLD"};
+    ScopedEnvVar low_utilization_evictions{
+        "MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_EVICTIONS_PER_TICK"};
+    ScopedEnvVar low_utilization_attempts{
+        "MOONCAKE_DFS_BUCKET_LOW_UTILIZATION_ATTEMPTS_PER_TICK"};
+    ScopedEnvVar bucket_recovery{"MOONCAKE_DFS_BUCKET_RECOVERY_ENABLED"};
+    ScopedEnvVar ready_bucket_count{"MOONCAKE_DFS_READY_BUCKET_COUNT"};
+    ScopedEnvVar bucket_create_concurrency{
+        "MOONCAKE_DFS_BUCKET_CREATE_CONCURRENCY"};
+    ScopedEnvVar bucket_allocation_timeout{
+        "MOONCAKE_DFS_BUCKET_ALLOCATION_TIMEOUT_MS"};
+    ScopedEnvVar batch_read_threads{"MOONCAKE_DFS_BATCH_READ_THREADS"};
+    ScopedEnvVar batch_read_merge{"MOONCAKE_DFS_BATCH_READ_MERGE_ENABLED"};
+    ScopedEnvVar direct_read{"MOONCAKE_DFS_DIRECT_READ_ENABLED"};
+    ScopedEnvVar batch_get_timeout{"MOONCAKE_DFS_BATCH_GET_TIMEOUT_MS"};
+    ScopedEnvVar batch_timeout_fixed{"MOONCAKE_DFS_BATCH_TIMEOUT_FIXED_MS"};
+    ScopedEnvVar max_inflight_batches{
+        "MOONCAKE_DFS_BATCH_GET_MAX_INFLIGHT_BATCHES"};
+    ScopedEnvVar max_inflight_bytes{
+        "MOONCAKE_DFS_BATCH_GET_MAX_INFLIGHT_BYTES"};
+    ScopedEnvVar force_replica{"MOONCAKE_DFS_FORCE_ONE_REPLICA"};
 };
 
 void ExpectDefaultConfig(const DistributedStorageConfig& config) {
@@ -71,6 +101,8 @@ void ExpectDefaultConfig(const DistributedStorageConfig& config) {
     EXPECT_EQ(config.shard_count, 64);
     EXPECT_EQ(config.shard_capacity, 4ULL * 1024 * 1024 * 1024);
     EXPECT_EQ(config.alignment, 4096);
+    EXPECT_EQ(config.bucket_batch_alignment, 512 * 1024);
+    EXPECT_TRUE(config.posix_write_context_enabled);
     EXPECT_TRUE(config.single_tenant);
     EXPECT_TRUE(config.eviction_enabled);
     EXPECT_DOUBLE_EQ(config.eviction_high_watermark, 0.9);
@@ -101,6 +133,75 @@ class DistributedStorageConfigTest : public ::testing::Test {
    protected:
     DistributedStorageEnvironment env;
 };
+
+TEST_F(DistributedStorageConfigTest, ReadsL4SettingsThroughTypedEnvironment) {
+    env.allocator.Set("shard");
+    env.allocator_type.Set("BUCKET");
+    env.low_utilization_evictions.Set("3");
+    env.low_utilization_attempts.Set("12");
+    env.bucket_recovery.Set("true");
+    env.ready_bucket_count.Set("6");
+    env.bucket_create_concurrency.Set("3");
+    env.bucket_allocation_timeout.Set("750");
+    env.batch_read_threads.Set("16");
+    env.batch_read_merge.Set("true");
+    env.direct_read.Set("false");
+    env.batch_get_timeout.Set("20000");
+    env.batch_timeout_fixed.Set("700");
+    env.max_inflight_batches.Set("4");
+    env.max_inflight_bytes.Set("4294967296");
+    env.force_replica.Set("true");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+    EXPECT_EQ(config.allocator_type, DfsAllocatorType::BUCKET);
+    EXPECT_TRUE(config.allocator_type_valid);
+    EXPECT_EQ(config.low_utilization_evictions_per_tick, 3);
+    EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 12);
+    EXPECT_TRUE(config.bucket_recovery_enabled);
+    EXPECT_EQ(config.ready_bucket_target, 6);
+    EXPECT_EQ(config.bucket_create_concurrency, 3);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms, 750);
+    EXPECT_NE(config.FormatStr().find("bucket_allocation_timeout_ms=750"),
+              std::string::npos);
+    EXPECT_EQ(config.batch_read_threads, 16);
+    EXPECT_TRUE(config.batch_read_merge_enabled);
+    EXPECT_FALSE(config.direct_read_enabled);
+    EXPECT_EQ(config.batch_get_timeout_ms, 20000U);
+    EXPECT_EQ(config.batch_timeout_fixed_ms, 700U);
+    EXPECT_EQ(config.batch_get_max_inflight_batches, 4U);
+    EXPECT_EQ(config.batch_get_max_inflight_bytes, 4294967296ULL);
+    EXPECT_TRUE(DistributedStorageConfig::IsReplicaEnabledFromEnvironment());
+}
+
+TEST_F(DistributedStorageConfigTest, InvalidL4SettingsKeepDefaultsAndValidation) {
+    env.allocator.Set("bucket");
+    env.low_utilization_evictions.Set("-1");
+    env.low_utilization_attempts.Set("0");
+    env.bucket_recovery.Set("invalid");
+    env.ready_bucket_count.Set("not-an-int");
+    env.bucket_allocation_timeout.Set("not-an-int");
+    env.batch_get_timeout.Set("-1");
+    env.max_inflight_bytes.Set("18446744073709551616");
+    env.force_replica.Set("invalid");
+
+    const auto config = DistributedStorageConfig::FromEnvironment();
+    const DistributedStorageConfig defaults;
+    EXPECT_EQ(config.allocator_type, DfsAllocatorType::BUCKET);
+    EXPECT_EQ(config.low_utilization_evictions_per_tick, 1);
+    EXPECT_EQ(config.low_utilization_eviction_attempts_per_tick, 8);
+    EXPECT_FALSE(config.bucket_recovery_enabled);
+    EXPECT_EQ(config.ready_bucket_target, defaults.ready_bucket_target);
+    EXPECT_EQ(config.bucket_allocation_timeout_ms,
+              defaults.bucket_allocation_timeout_ms);
+    EXPECT_EQ(config.batch_get_timeout_ms, defaults.batch_get_timeout_ms);
+    EXPECT_EQ(config.batch_get_max_inflight_bytes,
+              defaults.batch_get_max_inflight_bytes);
+    EXPECT_FALSE(DistributedStorageConfig::IsReplicaEnabledFromEnvironment());
+
+    env.allocator_type.Set("");
+    EXPECT_FALSE(
+        DistributedStorageConfig::FromEnvironment().allocator_type_valid);
+}
 
 TEST_F(DistributedStorageConfigTest, UsesDefaultsWhenEnvironmentIsUnset) {
     const auto config = DistributedStorageConfig::FromEnvironment();

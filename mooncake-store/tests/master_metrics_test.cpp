@@ -6,6 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <limits>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -19,6 +22,7 @@
 #include "types.h"
 #include "master_config.h"
 #include "master_metric_manager.h"
+#include "rpc_types.h"
 #include "version.h"
 
 namespace mooncake::test {
@@ -46,6 +50,324 @@ class MasterMetricsTest : public ::testing::Test {
         return {result.status, std::string(result.resp_body)};
     }
 };
+
+namespace {
+
+std::optional<double> FindServiceMetricValue(
+    const std::string& serialized, const std::string& metric_name,
+    const std::string& service_endpoint, const std::string& extra_label = "") {
+    const std::string metric_prefix = metric_name + "{";
+    const std::string endpoint_label =
+        "service_endpoint=\"" + service_endpoint + "\"";
+    size_t line_start = 0;
+    while (line_start < serialized.size()) {
+        const size_t line_end = serialized.find('\n', line_start);
+        const auto line = serialized.substr(
+            line_start, line_end == std::string::npos
+                            ? std::string::npos
+                            : line_end - line_start);
+        if (line.compare(0, metric_prefix.size(), metric_prefix) == 0 &&
+            line.find(endpoint_label) != std::string::npos &&
+            (extra_label.empty() ||
+             line.find(extra_label) != std::string::npos)) {
+            const size_t value_start = line.find_last_of(' ');
+            if (value_start == std::string::npos) return std::nullopt;
+            try {
+                return std::stod(line.substr(value_start + 1));
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+        }
+        if (line_end == std::string::npos) break;
+        line_start = line_end + 1;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+TEST_F(MasterMetricsTest, HistogramsDoNotContainSyntheticSamples) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto serialized = metrics.serialize_metrics();
+    EXPECT_EQ(serialized.find("master_value_size_bytes_count"),
+              std::string::npos);
+    EXPECT_EQ(serialized.find("master_client_offboarding_duration_ms_count"),
+              std::string::npos);
+    EXPECT_EQ(serialized.find("master_nof_heartbeat_probe_latency_ms_count"),
+              std::string::npos);
+    metrics.observe_value_size(4096);
+    EXPECT_NE(
+        metrics.serialize_metrics().find("master_value_size_bytes_count 1\n"),
+        std::string::npos);
+}
+
+TEST_F(MasterMetricsTest,
+       ServiceMetricsAggregateClientsAndApplyCumulativeSnapshotsOnce) {
+    auto& metrics = MasterMetricManager::instance();
+    static std::atomic<int> next_port{45100};
+    const std::string endpoint =
+        "198.51.100.24:" + std::to_string(next_port.fetch_add(1));
+    const UUID client_a = generate_uuid();
+    const UUID client_b = generate_uuid();
+    const auto outcome_metric =
+        "mooncake_master_service_dual_write_total";
+    const auto pending_metric =
+        "mooncake_master_service_dual_write_pending";
+    const auto read_metric =
+        "mooncake_master_service_read_failures_total";
+    auto value = [&](const std::string& name, const std::string& label = "") {
+        return FindServiceMetricValue(metrics.serialize_metrics(), name,
+                                      endpoint, label);
+    };
+    auto expect_value = [&](const std::string& name,
+                            const std::string& label, double expected) {
+        const auto actual = value(name, label);
+        EXPECT_TRUE(actual.has_value()) << name << " " << label;
+        EXPECT_DOUBLE_EQ(actual.value_or(-1.0), expected);
+    };
+
+    ServiceMetricsSnapshot snapshot_a;
+    snapshot_a.service_endpoint = endpoint;
+    snapshot_a.sequence = 1;
+    snapshot_a.dual_write_both_success = 3;
+    snapshot_a.dual_write_pending = 2;
+    snapshot_a.read_failures_memory = 4;
+    snapshot_a.read_failures_dfs = 1;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client_a, snapshot_a));
+    // An identical retry must not double-apply any cumulative counter.
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client_a, snapshot_a));
+
+    ServiceMetricsSnapshot snapshot_b;
+    snapshot_b.service_endpoint = endpoint;
+    snapshot_b.sequence = 1;
+    snapshot_b.dual_write_memory_only = 2;
+    snapshot_b.dual_write_pending = 1;
+    snapshot_b.read_failures_dfs = 2;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client_b, snapshot_b));
+
+    expect_value(outcome_metric, "outcome=\"both_success\"", 3.0);
+    expect_value(outcome_metric, "outcome=\"memory_only\"", 2.0);
+    expect_value(pending_metric, "", 3.0);
+    expect_value(read_metric, "replica_type=\"memory\"", 4.0);
+    expect_value(read_metric, "replica_type=\"dfs\"", 3.0);
+
+    auto updated_a = snapshot_a;
+    updated_a.sequence = 2;
+    updated_a.dual_write_both_success = 5;
+    updated_a.dual_write_pending = 0;
+    updated_a.read_failures_memory = 6;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client_a, updated_a));
+    expect_value(outcome_metric, "outcome=\"both_success\"", 5.0);
+    expect_value(pending_metric, "", 1.0);
+    expect_value(read_metric, "replica_type=\"memory\"", 6.0);
+
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client_a, snapshot_a));
+    auto decreasing_a = updated_a;
+    decreasing_a.sequence = 3;
+    decreasing_a.dual_write_both_success = 4;
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client_a, decreasing_a));
+    auto conflicting_a = updated_a;
+    conflicting_a.dual_write_both_success++;
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client_a, conflicting_a));
+    auto changed_endpoint = updated_a;
+    changed_endpoint.sequence = 3;
+    changed_endpoint.service_endpoint = "198.51.100.25:45199";
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client_a, changed_endpoint));
+    expect_value(outcome_metric, "outcome=\"both_success\"", 5.0);
+
+    snapshot_b.sequence = 2;
+    snapshot_b.dual_write_pending = 0;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client_b, snapshot_b));
+    expect_value(pending_metric, "", 0.0);
+}
+
+TEST_F(MasterMetricsTest, ServiceMetricsExpirePendingWithoutRecountingOnResume) {
+    auto& metrics = MasterMetricManager::instance();
+    const std::string endpoint = "198.51.100.24:45200";
+    const UUID client = generate_uuid();
+    ServiceMetricsSnapshot snapshot;
+    snapshot.service_endpoint = endpoint;
+    snapshot.sequence = 1;
+    snapshot.dual_write_both_success = 5;
+    snapshot.dual_write_pending = 3;
+    snapshot.read_failures_dfs = 2;
+    auto value = [&](const std::string& name, const std::string& label = "") {
+        return FindServiceMetricValue(metrics.serialize_metrics(), name,
+                                      endpoint, label).value_or(-1);
+    };
+    const std::string pending = "mooncake_master_service_dual_write_pending";
+    const std::string total = "mooncake_master_service_dual_write_total";
+    const std::string failures = "mooncake_master_service_read_failures_total";
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, snapshot));
+    EXPECT_EQ(value(pending), 3);
+    const auto now = std::chrono::steady_clock::now();
+    metrics.ExpireServiceMetricsPending(now + std::chrono::seconds(29));
+    EXPECT_EQ(value(pending), 3);
+    metrics.ExpireServiceMetricsPending(now + std::chrono::seconds(31));
+    metrics.ExpireServiceMetricsPending(now + std::chrono::seconds(32));
+    EXPECT_EQ(value(pending), 0);
+    // Identical retries revive liveness without replaying cumulative counts.
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, snapshot));
+    EXPECT_EQ(value(pending), 3);
+    EXPECT_EQ(value(total, "outcome=\"both_success\""), 5);
+    EXPECT_EQ(value(failures, "replica_type=\"dfs\""), 2);
+    metrics.ExpireServiceMetricsPending(now + std::chrono::seconds(31));
+    ++snapshot.sequence;
+    snapshot.dual_write_both_success = 7;
+    snapshot.dual_write_pending = 1;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, snapshot));
+    EXPECT_EQ(value(pending), 1);
+    EXPECT_EQ(value(total, "outcome=\"both_success\""), 7);
+    EXPECT_EQ(value(failures, "replica_type=\"dfs\""), 2);
+    --snapshot.sequence;
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, snapshot));
+    EXPECT_EQ(value(pending), 1);
+}
+
+TEST_F(MasterMetricsTest, ServiceL4MetricsAggregateHistogramsAndDeduplicate) {
+    auto& metrics = MasterMetricManager::instance();
+    const std::string endpoint = "198.51.100.24:45301";
+    const UUID first = generate_uuid();
+    const UUID second = generate_uuid();
+    ServiceMetricsSnapshot snapshot;
+    snapshot.service_endpoint = endpoint;
+    snapshot.sequence = 1;
+    snapshot.l4.read_operations[0] = 2;
+    snapshot.l4.read_bytes[0] = 8192;
+    snapshot.l4.read_duration_us[0] = 75000;
+    snapshot.l4.read_duration_buckets[0][7] = 1;  // 25 ms
+    snapshot.l4.read_duration_buckets[0][8] = 1;  // 50 ms
+    ASSERT_TRUE(metrics.ReportServiceMetrics(first, snapshot));
+    ASSERT_TRUE(metrics.ReportServiceMetrics(first, snapshot));
+    auto value = [&](const std::string& name, const std::string& label = "") {
+        return FindServiceMetricValue(metrics.serialize_metrics(), name,
+                                      endpoint, label)
+            .value_or(-1);
+    };
+    const std::string prefix = "mooncake_master_service_l4_";
+    EXPECT_EQ(value(prefix + "read_operations_total",
+                    "mode=\"prefetch\",result=\"success\""),
+              2);
+    EXPECT_EQ(value(prefix + "restore_bytes_total", "mode=\"prefetched\""), 0);
+    EXPECT_EQ(value(prefix + "read_duration_seconds_bucket", "le=\"0.025000\""),
+              1);
+    EXPECT_EQ(value(prefix + "read_duration_seconds_bucket", "le=\"0.050000\""),
+              2);
+    EXPECT_DOUBLE_EQ(value(prefix + "read_duration_seconds_sum"), 0.075);
+
+    // Another rank (or restarted client with a new UUID) adds its own totals.
+    snapshot.l4.restore_ranges[0] = 2;
+    snapshot.l4.restore_bytes[0] = 1024;
+    snapshot.l4.restore_ranges[1] = 1;
+    snapshot.l4.restore_bytes[1] = 512;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(second, snapshot));
+    ++snapshot.sequence;
+    snapshot.l4.restore_bytes[0] = 2048;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(second, snapshot));
+    ASSERT_TRUE(metrics.ReportServiceMetrics(second, snapshot));
+    EXPECT_EQ(value(prefix + "read_operations_total",
+                    "mode=\"prefetch\",result=\"success\""),
+              4);
+    EXPECT_EQ(value(prefix + "read_bytes_total",
+                    "mode=\"prefetch\",result=\"success\""),
+              16384);
+    EXPECT_EQ(value(prefix + "read_duration_seconds_count"), 4);
+    EXPECT_DOUBLE_EQ(value(prefix + "read_duration_seconds_sum"), 0.15);
+    EXPECT_EQ(value(prefix + "read_duration_seconds_bucket", "le=\"+Inf\""), 4);
+    EXPECT_EQ(value(prefix + "restore_ranges_total", "mode=\"prefetched\""), 2);
+    EXPECT_EQ(value(prefix + "restore_bytes_total", "mode=\"prefetched\""),
+              2048);
+    EXPECT_EQ(value(prefix + "restore_bytes_total", "mode=\"on_demand\""), 512);
+    EXPECT_EQ(value("mooncake_master_service_reporting_clients"), 2);
+}
+
+TEST_F(MasterMetricsTest, ServiceL4MetricsRejectInvalidSnapshotsAtomically) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto client = generate_uuid();
+    ServiceMetricsSnapshot initial;
+    initial.service_endpoint = "198.51.100.24:45302";
+    initial.sequence = 1;
+    initial.l4.read_operations[3] = 1;
+    initial.l4.read_bytes[3] = 4096;  // Successful bytes in a failed batch.
+    initial.l4.read_duration_us[3] = 50000;
+    initial.l4.read_duration_buckets[3][8] = 1;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, initial));
+    auto invalid = initial;
+    invalid.l4.restore_bytes[0] = 1;  // Conflicting retry of the same sequence.
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, invalid));
+    invalid = initial;
+    invalid.sequence = 2;
+    invalid.l4.read_bytes[3] = 4095;
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, invalid));
+    invalid = initial;
+    invalid.sequence = 2;
+    invalid.l4.read_duration_buckets[3][9] =
+        1;  // More samples than operations.
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, invalid));
+    invalid = initial;
+    invalid.sequence = 2;
+    invalid.l4.read_duration_us[3]++;
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, invalid));
+    invalid = initial;
+    invalid.sequence = 2;
+    invalid.dual_write_both_success = 9;
+    invalid.l4.restore_bytes[0] = std::numeric_limits<uint64_t>::max();
+    EXPECT_FALSE(metrics.ReportServiceMetrics(client, invalid));
+    const auto serialized = metrics.serialize_metrics();
+    EXPECT_EQ(FindServiceMetricValue(
+                  serialized, "mooncake_master_service_dual_write_total",
+                  initial.service_endpoint, "outcome=\"both_success\"")
+                  .value_or(-1),
+              0);
+    EXPECT_EQ(
+        FindServiceMetricValue(
+            serialized, "mooncake_master_service_l4_read_bytes_total",
+            initial.service_endpoint, "mode=\"on_demand\",result=\"failure\"")
+            .value_or(-1),
+        4096);
+    EXPECT_EQ(FindServiceMetricValue(
+                  serialized, "mooncake_master_service_l4_restore_bytes_total",
+                  initial.service_endpoint, "mode=\"prefetched\"")
+                  .value_or(-1),
+              0);
+}
+
+TEST_F(MasterMetricsTest, ServiceL4ReporterExpiryAndResumeDoNotReplayCounters) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto client = generate_uuid();
+    ServiceMetricsSnapshot snapshot;
+    snapshot.service_endpoint = "198.51.100.24:45303";
+    snapshot.sequence = 1;
+    snapshot.l4.restore_bytes[0] = 1024;
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, snapshot));
+    auto value = [&](const std::string& name) {
+        return FindServiceMetricValue(
+                   metrics.serialize_metrics(), name, snapshot.service_endpoint,
+                   name.find("restore_bytes") != std::string::npos
+                       ? "mode=\"prefetched\""
+                       : "")
+            .value_or(-1);
+    };
+    const std::string reporters = "mooncake_master_service_reporting_clients";
+    const std::string bytes = "mooncake_master_service_l4_restore_bytes_total";
+    EXPECT_EQ(value(reporters), 1);
+    metrics.ExpireServiceMetricsPending(std::chrono::steady_clock::now() +
+                                        std::chrono::seconds(31));
+    EXPECT_EQ(value(reporters), 0);
+    ASSERT_TRUE(metrics.ReportServiceMetrics(client, snapshot));
+    EXPECT_EQ(value(reporters), 1);
+    EXPECT_EQ(value(bytes), 1024);
+}
+
+TEST_F(MasterMetricsTest, PromotionExecutionGiveUpIsExported) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto previous = metrics.get_promotion_execution_gave_up();
+    metrics.inc_promotion_execution_gave_up();
+    EXPECT_NE(metrics.serialize_metrics().find(
+                  "master_promotion_execution_gave_up_total " +
+                  std::to_string(previous + 1) + "\n"),
+              std::string::npos);
+}
 
 TEST_F(MasterMetricsTest, InitialStatusTest) {
     auto& metrics = MasterMetricManager::instance();
@@ -1358,6 +1680,57 @@ TEST_F(MasterMetricsTest, DuplicatePutResponsesCountItemsWithoutPerKeyLogs) {
     EXPECT_EQ(response.http_status, 200);
     EXPECT_NE(response.body.find(sample), std::string::npos);
     EXPECT_NE(response.body.find(batch_sample), std::string::npos);
+}
+
+TEST_F(MasterMetricsTest, EmptyBatchesDoNotCountAsFailures) {
+    auto& metrics = MasterMetricManager::instance();
+    const auto failures = [&] {
+        return std::array{metrics.get_batch_exist_key_failures(),
+                          metrics.get_batch_query_ip_failures(),
+                          metrics.get_batch_replica_clear_failures(),
+                          metrics.get_batch_get_replica_list_failures(),
+                          metrics.get_batch_put_start_failures(),
+                          metrics.get_batch_put_end_failures(),
+                          metrics.get_batch_put_revoke_failures()};
+    };
+    const auto before = failures();
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 100;
+    WrappedMasterService service(config);
+    const auto client = generate_uuid();
+    service.BatchExistKey({});
+    service.BatchProbeKey(GrantLeasePolicy{}, {});
+    service.BatchQueryIp({});
+    service.BatchReplicaClear({}, client, "unused");
+    service.BatchGetReplicaList({});
+    service.BatchPutStart(client, {}, {}, ReplicateConfig{});
+    service.BatchPutEnd(client, {});
+    service.BatchPutRevoke(client, {});
+    service.BatchUpsertStart(client, {}, {}, ReplicateConfig{});
+    service.BatchUpsertEnd(client, {});
+    service.BatchUpsertRevoke(client, {});
+    EXPECT_EQ(failures(), before);
+
+    // Epoch rejection must follow the same empty-batch accounting rule.
+    auto stale_epoch = generate_uuid();
+    ASSERT_NE(stale_epoch, service.GetDfsMasterEpoch().value());
+    service.BatchPutEnd(client, {}, ReplicaType::MEMORY, "default",
+                        stale_epoch);
+    service.BatchPutRevoke(client, {}, ReplicaType::MEMORY, "default",
+                           stale_epoch);
+    service.BatchUpsertEnd(client, {}, "default", stale_epoch);
+    service.BatchUpsertRevoke(client, {}, "default", stale_epoch);
+    EXPECT_EQ(failures(), before);
+
+    // Nonempty stale batches still count as failed requests and items.
+    service.BatchPutEnd(client, {ObjectMeta{}}, ReplicaType::MEMORY, "default",
+                        stale_epoch);
+    service.BatchPutRevoke(client, {"key"}, ReplicaType::MEMORY, "default",
+                           stale_epoch);
+    service.BatchUpsertEnd(client, {ObjectMeta{}}, "default", stale_epoch);
+    service.BatchUpsertRevoke(client, {"key"}, "default", stale_epoch);
+    EXPECT_EQ(metrics.get_batch_put_end_failures(), before[5] + 2);
+    EXPECT_EQ(metrics.get_batch_put_revoke_failures(), before[6] + 2);
 }
 
 }  // namespace mooncake::test

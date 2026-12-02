@@ -3,20 +3,24 @@
 
 // csignal must precede coro_http_client.hpp: the bundled ylt's coro_io.hpp
 // calls std::signal without including <csignal> itself.
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 #include <ylt/coro_http/coro_http_client.hpp>
 
 #include "client_metric.h"
 #include "common/network.h"
 #include "environment_variables.h"
 #include "real_client.h"
+#include "storage/distributed/fs_adapter.h"
 #include "test_server_helpers.h"
 #include "version.h"
 
@@ -219,6 +223,177 @@ TEST_F(ClientMetricsTest, ClientMetricsSummaryTest) {
     std::cout << "Full Client Metrics Summary:\n" << summary << std::endl;
 }
 
+TEST_F(ClientMetricsTest, DirectStorageMetricSourceClassification) {
+    EXPECT_STREQ(DirectStorageMetricSource(ReplicaType::DISK), "dfs");
+    EXPECT_STREQ(DirectStorageMetricSource(ReplicaType::DFS), "dfs");
+    EXPECT_STREQ(DirectStorageMetricSource(ReplicaType::LOCAL_DISK),
+                 "local_disk");
+}
+
+TEST_F(ClientMetricsTest, PosixIoMetricsSeparatePathAndResult) {
+    ClientMetric metrics(0);
+    auto& dfs = metrics.dfs_metric;
+
+    // One sample per adapter call, so sum/count is the per-call latency.
+    dfs.ObservePosixIo(/*write=*/false, "direct", 4u << 20, 800, true);
+    dfs.ObservePosixIo(/*write=*/false, "direct", 4u << 20, 1200, true);
+    dfs.ObservePosixIo(/*write=*/false, "staged", 4096, 50, true);
+    // A failed call still counts as an attempt but stays out of the
+    // successful-latency average.
+    dfs.ObservePosixIo(/*write=*/false, "direct", 4u << 20, 30000, false);
+
+    EXPECT_EQ(dfs.dfs_posix_read_ops.value({"direct", "success"}), 2);
+    EXPECT_EQ(dfs.dfs_posix_read_ops.value({"direct", "failure"}), 1);
+    EXPECT_EQ(dfs.dfs_posix_read_ops.value({"staged", "success"}), 1);
+    EXPECT_EQ(dfs.dfs_posix_read_bytes.value({"direct", "success"}),
+              2 * (4u << 20));
+    // Staged and direct are never mixed: the labels keep them apart.
+    EXPECT_EQ(dfs.dfs_posix_read_bytes.value({"staged", "success"}), 4096);
+
+    dfs.ObservePosixIo(/*write=*/true, "buffered", 1u << 20, 400, true);
+    EXPECT_EQ(dfs.dfs_posix_write_ops.value({"buffered", "success"}), 1);
+    EXPECT_EQ(dfs.dfs_posix_write_bytes.value({"buffered", "success"}),
+              1u << 20);
+    EXPECT_EQ(dfs.dfs_posix_read_ops.value({"buffered", "success"}), 0);
+
+    std::string serialized;
+    metrics.serialize(serialized);
+    // Assert the exported numbers, not just that the series exist: the whole
+    // point of the result dimension is that the stalled 30 ms sample stays out
+    // of the successful average.
+    const auto find_value = [&serialized](const std::string& name,
+                                          const std::string& labels) {
+        const std::string needle = name + "{" + labels + "} ";
+        const auto pos = serialized.find(needle);
+        if (pos == std::string::npos) return std::string{};
+        const auto start = pos + needle.size();
+        const auto end = serialized.find('\n', start);
+        return serialized.substr(start, end - start);
+    };
+    const std::string direct_ok = "path=\"direct\",result=\"success\"";
+    const std::string direct_fail = "path=\"direct\",result=\"failure\"";
+    EXPECT_EQ(find_value("mooncake_dfs_posix_read_latency_us_sum", direct_ok),
+              "2000");
+    EXPECT_EQ(find_value("mooncake_dfs_posix_read_latency_us_count", direct_ok),
+              "2");
+    EXPECT_EQ(
+        find_value("mooncake_dfs_posix_read_latency_us_sum", direct_fail),
+        "30000");
+    EXPECT_EQ(
+        find_value("mooncake_dfs_posix_read_latency_us_count", direct_fail),
+        "1");
+}
+
+TEST_F(ClientMetricsTest, PosixIoPathLabelsAreStable) {
+    // Scrape queries key off these spellings, so they must not drift.
+    EXPECT_STREQ(FsIoPathName(FsIoPath::kDirect), "direct");
+    EXPECT_STREQ(FsIoPathName(FsIoPath::kStaged), "staged");
+    EXPECT_STREQ(FsIoPathName(FsIoPath::kBuffered), "buffered");
+}
+
+// Regression for the teardown race: a timed-out BatchGet keeps reading on a
+// detached thread, so its IoScope can outlive whoever installed the observer.
+// The observer must therefore own the state it reports to instead of pointing
+// back at its installer, and it must survive the installer being destroyed
+// mid-I/O. Failure here is either std::bad_function_call from an emptied
+// observer (which a noexcept destructor turns into std::terminate) or a
+// use-after-free of the captured state.
+TEST_F(ClientMetricsTest, PosixIoObserverOutlivesItsInstaller) {
+    class BlockingAdapter : public FileSystemAdapter {
+       public:
+        void ReadWhileBlocked(
+            const std::shared_ptr<std::atomic<bool>>& release) {
+            iovec iov{nullptr, 4096};
+            // The scope is entered here, mirroring an adapter call that is
+            // already past IoScope construction when the owner goes away.
+            IoScope scope(this, /*write=*/false, FsIoPath::kDirect,
+                          TotalIovBytes(&iov, 1));
+            while (!release->load()) std::this_thread::yield();
+            scope.MarkSuccess(true);
+        }
+
+        tl::expected<void, ErrorCode> DeleteFile(const std::string&) override {
+            return {};
+        }
+        tl::expected<bool, ErrorCode> FileExists(const std::string&) override {
+            return true;
+        }
+        tl::expected<std::vector<std::string>, ErrorCode> ListFiles(
+            const std::string&) override {
+            return std::vector<std::string>{};
+        }
+        tl::expected<size_t, ErrorCode> GetFileSize(
+            const std::string&) override {
+            return size_t{0};
+        }
+        tl::expected<void, ErrorCode> Init(const std::string&) override {
+            return {};
+        }
+        tl::expected<void, ErrorCode> Shutdown() override { return {}; }
+        const char* GetName() const override { return "blocking-fake"; }
+    };
+
+    BlockingAdapter adapter;
+    auto release = std::make_shared<std::atomic<bool>>(false);
+
+    // Stand-in for Client::metrics_: the owner scope below drops its reference
+    // while the read is still blocked, exactly like ~Client during teardown.
+    auto metric = std::make_shared<ClientMetric>(0);
+    adapter.SetIoObserver([metric](const FsIoObservation& observation) {
+        metric->dfs_metric.ObservePosixIo(
+            observation.write, FsIoPathName(observation.path),
+            observation.bytes, observation.latency_us, observation.success);
+    });
+
+    std::thread reader(
+        [&adapter, release] { adapter.ReadWhileBlocked(release); });
+
+    // Give the reader time to enter IoScope, then drop the owner's reference.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::weak_ptr<ClientMetric> probe = metric;
+    metric.reset();
+
+    // The observer's copy must be what keeps the metric alive now. This is the
+    // property the fix buys: the reporting target outlives its installer.
+    EXPECT_FALSE(probe.expired());
+
+    release->store(true);
+    reader.join();
+
+    // The late observation ran against the captured metric without touching
+    // the destroyed owner. The adapter still holds the observer, so the metric
+    // stays alive until the adapter goes away -- that is expected, and the
+    // point is that nothing here crashed or observed a dangling owner.
+    EXPECT_FALSE(probe.expired());
+    adapter.SetIoObserver(nullptr);
+    EXPECT_TRUE(probe.expired());
+}
+
+TEST_F(ClientMetricsTest, WaitingQueueL4MetricsSeparateReadsFromConsumption) {
+    ClientMetric metrics(0);
+    metrics.ObserveL4Read(true, true, 8192, 0.025);
+    metrics.ObserveL4Read(false, false, 4096, 0.050);
+    auto& direct = metrics.direct_storage_metric;
+    EXPECT_EQ(direct.l4_read_operations_total.value({"prefetch", "success"}),
+              1);
+    EXPECT_EQ(direct.l4_read_bytes_total.value({"prefetch", "success"}), 8192);
+    // A partially failed batch retains its successfully read byte count.
+    EXPECT_EQ(direct.l4_read_bytes_total.value({"on_demand", "failure"}), 4096);
+    EXPECT_EQ(direct.l4_restore_bytes_total.value({"prefetched"}), 0);
+
+    metrics.ObserveL4Restore(true, 2, 1024);
+    metrics.ObserveL4Restore(false, 1, 512);
+    EXPECT_EQ(direct.l4_restore_ranges_total.value({"prefetched"}), 2);
+    EXPECT_EQ(direct.l4_restore_bytes_total.value({"prefetched"}), 1024);
+    EXPECT_EQ(direct.l4_restore_bytes_total.value({"on_demand"}), 512);
+    std::string serialized;
+    metrics.serialize(serialized);
+    EXPECT_NE(serialized.find("mooncake_l4_read_duration_seconds_bucket"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("mooncake_l4_restore_bytes_total"),
+              std::string::npos);
+}
+
 TEST_F(ClientMetricsTest, ByteFormattingTest) {
     TransferMetric metrics;
 
@@ -297,6 +472,23 @@ TEST_F(ClientMetricsTest, ZeroSumHybridHistogramPreservesExistingMetrics) {
 
     histogram.serialize(serialized);
 
+    EXPECT_EQ(serialized.find("existing_metric 1\n"), 0u);
+    EXPECT_NE(serialized.find("request_latency_count{route=\"idle\"} 1\n"),
+              std::string::npos);
+    EXPECT_NE(serialized.find("request_latency_sum{route=\"idle\"} 0\n"),
+              std::string::npos);
+    EXPECT_NE(serialized.find(
+                  "request_latency_bucket{route=\"idle\",le=\"+Inf\"} 1\n"),
+              std::string::npos);
+}
+
+TEST_F(ClientMetricsTest, EmptyMergedHybridHistogramPreservesExistingMetrics) {
+    ylt::metric::hybrid_histogram_1t histogram(
+        "request_latency", "Request latency", {10.0}, {}, {"route"});
+    const std::array<uint64_t, 2> buckets{};
+    histogram.merge({"idle"}, buckets, 0);
+    std::string serialized = "existing_metric 1\n";
+    histogram.serialize(serialized);
     EXPECT_EQ(serialized, "existing_metric 1\n");
 }
 
@@ -724,6 +916,55 @@ TEST_F(ClientMetricsTest, HttpMetricsEndpointReturns503WhenMetricsDisabled) {
     EXPECT_EQ(client->tearDownAll(), 0);
 }
 
+TEST_F(ClientMetricsTest, ServiceL4ReportsWithoutClientMetricsOrHttpEndpoint) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "0", 1);
+    std::unordered_set<int> used_ports;
+    const int rpc_port = GetTestPort(used_ports);
+    const int http_port = GetTestPort(used_ports);
+    const int client_port = GetTestPort(used_ports);
+    ASSERT_GT(rpc_port, 0);
+    ASSERT_GT(http_port, 0);
+    ASSERT_GT(client_port, 0);
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_rpc_port(rpc_port)
+                                 .set_http_metrics_port(http_port)
+                                 .set_http_metadata_port(0)
+                                 .build()));
+    auto client = Client::Create("127.0.0.1:" + std::to_string(client_port),
+                                 "P2PHANDSHAKE", "tcp", std::nullopt,
+                                 master.master_address());
+    ASSERT_TRUE(client.has_value());
+    EXPECT_FALSE((*client)->MetricsEnabled());
+    const std::string endpoint = "198.51.100.61:45304";
+    ASSERT_EQ((*client)->SetServiceEndpoint(endpoint), 0);
+    (*client)->ObserveL4Read(true, true, 8192, 0.025);
+    (*client)->ObserveL4Read(false, false, 4096, 0.050);
+    (*client)->ObserveL4Restore(true, 2, 1024);
+    (*client)->ObserveL4Restore(false, 1, 512);
+    const std::string expected =
+        "mooncake_master_service_l4_restore_bytes_total{service_endpoint=\"" +
+        endpoint + "\",mode=\"prefetched\"} 1024";
+    HttpResponse response{};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    do {
+        response = FetchUrl("http://127.0.0.1:" + std::to_string(http_port) +
+                            "/metrics");
+        if (response.body.find(expected) != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (std::chrono::steady_clock::now() < deadline);
+    EXPECT_EQ(response.status, 200);
+    EXPECT_NE(response.body.find(expected), std::string::npos) << response.body;
+    EXPECT_NE(response.body.find(
+                  "mooncake_master_service_l4_read_duration_seconds_bucket"),
+              std::string::npos);
+    EXPECT_NE(response.body.find("mode=\"on_demand\",result=\"failure\"} 4096"),
+              std::string::npos);
+    client->reset();
+}
+
 TEST_F(ClientMetricsTest, HttpMetricsPortConflictDoesNotFailSetup) {
     std::unordered_set<int> used_ports;
     int master_rpc_port = GetTestPort(used_ports);
@@ -758,6 +999,117 @@ TEST_F(ClientMetricsTest, HttpMetricsPortConflictDoesNotFailSetup) {
 
     EXPECT_EQ(second_client->tearDownAll(), 0);
     EXPECT_EQ(first_client->tearDownAll(), 0);
+}
+
+TEST_F(ClientMetricsTest, HttpMetricsAutoPortsKeepEightClientsAccessible) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_http_metadata_port(0)
+                                 .build()));
+
+    // Observe the actual bound ports advertised to users, not preselected ports.
+    class PortLogSink : public google::LogSink {
+       public:
+        PortLogSink() { google::AddLogSink(this); }
+        ~PortLogSink() override { google::RemoveLogSink(this); }
+        void send(google::LogSeverity, const char*, const char*, int,
+                  const struct ::tm*, const char* message, size_t length) override {
+            const std::string text(message, length);
+            const std::string prefix = "Client HTTP server started on port ";
+            const auto offset = text.find(prefix);
+            if (offset == std::string::npos) return;
+            const int port = std::stoi(text.substr(offset + prefix.size()));
+            std::lock_guard<std::mutex> lock(mutex_);
+            ports_.push_back(port);
+        }
+        std::vector<int> ports() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return ports_;
+        }
+
+       private:
+        std::mutex mutex_;
+        std::vector<int> ports_;
+    } log_sink;
+
+    std::vector<std::shared_ptr<RealClient>> clients;
+    // Four TP=2 services share the same network namespace: eight live Clients.
+    for (int i = 0; i < 8; ++i) {
+        auto client = RealClient::create();
+        clients.push_back(client);
+        auto setup = SetupClientWithHttp(client, "127.0.0.1",
+                                         master.master_address(), true, 0);
+        ASSERT_TRUE(setup.has_value()) << toString(setup.error());
+        const auto snapshot = client->get_client_metrics();
+        ASSERT_TRUE(snapshot.has_value());
+        EXPECT_NE(snapshot->find("# HELP"), std::string::npos);
+    }
+    const auto ports = log_sink.ports();
+    ASSERT_EQ(ports.size(), clients.size());
+    const std::unordered_set<int> distinct_ports(ports.begin(), ports.end());
+    EXPECT_EQ(distinct_ports.size(), clients.size());
+    for (int port : ports) {
+        ASSERT_GT(port, 0);
+        const auto endpoint = "http://127.0.0.1:" + std::to_string(port);
+        EXPECT_EQ(FetchUrl(endpoint + "/health").status, 200);
+        const auto metrics = FetchUrl(endpoint + "/metrics");
+        EXPECT_EQ(metrics.status, 200);
+        EXPECT_NE(metrics.body.find("# HELP"), std::string::npos);
+    }
+    for (auto& client : clients) {
+        EXPECT_EQ(client->tearDownAll(), 0);
+        EXPECT_FALSE(client->get_client_metrics().has_value());
+    }
+}
+
+TEST_F(ClientMetricsTest, EmbeddedSnapshotDoesNotRequireHttpListener) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_http_metadata_port(0)
+                                 .build()));
+    auto client = RealClient::create();
+    EXPECT_FALSE(client->get_client_metrics().has_value());
+    auto setup = SetupClientWithHttp(client, "127.0.0.1",
+                                     master.master_address(), false, 0);
+    ASSERT_TRUE(setup.has_value()) << toString(setup.error());
+    ASSERT_TRUE(client->get_client_metrics().has_value());
+    EXPECT_NE(client->get_client_metrics()->find("mooncake_build_info"),
+              std::string::npos);
+    EXPECT_EQ(client->tearDownAll(), 0);
+    EXPECT_FALSE(client->get_client_metrics().has_value());
+}
+
+TEST_F(ClientMetricsTest, EmbeddedSnapshotCanRaceWithTeardown) {
+    ScopedEnv metrics_env("MC_STORE_CLIENT_METRIC");
+    setenv("MC_STORE_CLIENT_METRIC", "1", 1);
+    mooncake::testing::InProcMaster master;
+    ASSERT_TRUE(master.Start(mooncake::InProcMasterConfigBuilder()
+                                 .set_http_metadata_port(0)
+                                 .build()));
+    auto client = RealClient::create();
+    ASSERT_TRUE(SetupClientWithHttp(client, "127.0.0.1",
+                                    master.master_address(), false, 0)
+                    .has_value());
+    std::atomic<bool> stopped{false};
+    std::atomic<bool> started{false};
+    std::atomic<size_t> snapshots{0};
+    std::thread reporter([&] {
+        while (!stopped.load()) {
+            if (client->get_client_metrics()) snapshots.fetch_add(1);
+            started.store(true);
+        }
+    });
+    while (!started.load()) std::this_thread::yield();
+    const auto result = client->tearDownAll();
+    stopped.store(true);
+    reporter.join();
+    EXPECT_EQ(result, 0);
+    EXPECT_GT(snapshots.load(), 0);
+    EXPECT_FALSE(client->get_client_metrics().has_value());
 }
 
 }  // namespace mooncake::test

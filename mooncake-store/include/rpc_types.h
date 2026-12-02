@@ -1,11 +1,14 @@
 #pragma once
 
 #include <optional>
+#include <utility>
 
 #include <ylt/util/tl/expected.hpp>
 
 #include "types.h"
+#include "service_metrics.h"
 #include "replica.h"
+#include "storage/distributed/dfs_io_timeout.h"
 #include "task_manager.h"
 #include "weight_management.h"
 
@@ -20,6 +23,45 @@ struct ObjectMeta {
     std::optional<uint64_t> object_checksum;
 };
 YLT_REFL(ObjectMeta, key, object_checksum);
+
+// Completion metadata for the generation-fenced put RPCs (PutEndV2,
+// PutRevokeV2 and their batch forms). Kept separate from ObjectMeta so those
+// RPCs keep their original wire schema: an older client and an older master
+// continue to exchange ObjectMeta unchanged. A non-zero dfs_generation is
+// itself the proof that the master speaks the V2 forms, because only a master
+// whose bucket allocator stamps allocations emits one.
+struct ObjectMetaV2 {
+    std::string key;
+    std::optional<uint64_t> object_checksum;
+    // The DFS allocation this completion belongs to, as returned by PutStart.
+    // 0 means "not supplied" and keeps the previous field-only behaviour.
+    uint64_t dfs_generation = 0;
+};
+YLT_REFL(ObjectMetaV2, key, object_checksum, dfs_generation);
+
+// A revoke request that carries each key's DFS allocation generation. Uses its
+// own type rather than ObjectMetaV2 so the batch shape stays explicit.
+struct RevokeObjectMetaV2 {
+    std::string key;
+    uint64_t dfs_generation = 0;
+};
+YLT_REFL(RevokeObjectMetaV2, key, dfs_generation);
+
+struct DfsMissingBucketReport {
+    int64_t bucket_id = -1;
+};
+YLT_REFL(DfsMissingBucketReport, bucket_id);
+
+struct DfsBucketSnapshotResponse {
+    UUID epoch{};
+    uint64_t version = 0;
+    bool unchanged = false;
+    uint32_t heartbeat_interval_seconds = 30;
+    uint64_t batch_timeout_fixed_ms = kDefaultDfsBatchTimeoutFixedMs;
+    std::vector<int64_t> bucket_ids;
+};
+YLT_REFL(DfsBucketSnapshotResponse, epoch, version, unchanged,
+         heartbeat_interval_seconds, batch_timeout_fixed_ms, bucket_ids);
 
 enum class ReplicaActionType {
     ADD = 0,
@@ -78,6 +120,30 @@ struct PingResponse {
 };
 YLT_REFL(PingResponse, view_version_id, client_status);
 
+YLT_REFL(ServiceL4Metrics, read_operations, read_bytes, read_duration_us,
+         read_duration_buckets, restore_ranges, restore_bytes);
+
+// Cumulative, per-client service-level I/O metrics. Reports are sent from a
+// background thread so they do not add RPCs to foreground data operations or
+// the heartbeat path. The master deduplicates reports by client UUID and
+// sequence number.
+struct ServiceMetricsSnapshot {
+    std::string service_endpoint;
+    uint64_t sequence = 0;
+    uint64_t dual_write_both_success = 0;
+    uint64_t dual_write_memory_only = 0;
+    uint64_t dual_write_dfs_only = 0;
+    uint64_t dual_write_neither_success = 0;
+    uint64_t dual_write_pending = 0;
+    uint64_t read_failures_memory = 0;
+    uint64_t read_failures_dfs = 0;
+    ServiceL4Metrics l4;
+};
+YLT_REFL(ServiceMetricsSnapshot, service_endpoint, sequence,
+         dual_write_both_success, dual_write_memory_only, dual_write_dfs_only,
+         dual_write_neither_success, dual_write_pending, read_failures_memory,
+         read_failures_dfs, l4);
+
 /**
  * @brief Response structure for GetReplicaList operation
  */
@@ -125,15 +191,23 @@ struct GetStorageConfigResponse {
     std::string fsdir;
     bool enable_disk_eviction;
     uint64_t quota_bytes;
+    std::string dfs_fsdir;
+    std::string dfs_root_identity;
 
-    GetStorageConfigResponse() : enable_disk_eviction(true), quota_bytes(0) {}
+    GetStorageConfigResponse()
+        : enable_disk_eviction(true), quota_bytes(0) {}
     GetStorageConfigResponse(const std::string& fsdir_param,
-                             bool enable_eviction, uint64_t quota)
+                             bool enable_eviction, uint64_t quota,
+                             std::string dfs_fsdir_param = {},
+                             std::string dfs_root_identity_param = {})
         : fsdir(fsdir_param),
           enable_disk_eviction(enable_eviction),
-          quota_bytes(quota) {}
+          quota_bytes(quota),
+          dfs_fsdir(std::move(dfs_fsdir_param)),
+          dfs_root_identity(std::move(dfs_root_identity_param)) {}
 };
-YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes);
+YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes,
+         dfs_fsdir, dfs_root_identity);
 
 struct NoFSegmentOwnerInfo {
     UUID segment_id;

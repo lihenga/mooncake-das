@@ -1,4 +1,5 @@
 #include "task_manager.h"
+#include <algorithm>
 #include <glog/logging.h>
 
 namespace mooncake {

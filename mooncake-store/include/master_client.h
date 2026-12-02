@@ -1,7 +1,12 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
 #pragma once
 
 #include <atomic>
 #include <csignal>
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -70,19 +75,34 @@ inline void ApplyRpcTimeoutOverrides(ClientConfig& client_config,
 inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
     bool ha_enabled = false) {
     RpcClientPool::PoolConfig config;
-    if (ha_enabled) {
-        // HA monitor and heartbeat loops own the retry schedule. Keep each
-        // attempt bounded so a deleted pod IP that silently drops SYNs cannot
-        // block failover on YLT's default 4 x 30-second retry budget.
-        config.connect_retry_count = 0;
-        config.reconnect_wait_time = std::chrono::milliseconds{0};
-        config.client_config.connect_timeout_duration = std::chrono::seconds{1};
+    // The outer heartbeat/reconnect loops own recovery in both HA and
+    // non-HA modes. Avoid pool-level retries and waits so every Master RPC
+    // returns connection failures to its caller promptly.
+    config.connect_retry_count = 0;
+    config.reconnect_wait_time = std::chrono::milliseconds(0);
+    config.client_config.connect_timeout_duration =
+        std::chrono::seconds(1);
+    // Keep the parameter to preserve the HA/non-HA policy construction API;
+    // both modes currently use the same bounded connection policy.
+    (void)ha_enabled;
+    if (const char* retry_count = std::getenv("MC_RPC_CONNECT_RETRY_COUNT")) {
+        const auto parsed = std::atoll(retry_count);
+        config.connect_retry_count =
+            parsed > 0 ? static_cast<decltype(config.connect_retry_count)>(
+                            parsed)
+                       : 0;
     }
-
+    if (const char* wait_ms = std::getenv("MC_RPC_RECONNECT_WAIT_MS")) {
+        const auto parsed = std::atoll(wait_ms);
+        config.reconnect_wait_time =
+            std::chrono::milliseconds(parsed > 0 ? parsed : 0);
+    }
     if (RpcProtocolConfig::FromEnvironment().use_rdma) {
         MaybeEnableRdmaSocketConfig(config.client_config.socket_config);
     }
 
+    // Unset MC_RPC_* variables keep the configured pool defaults; explicit
+    // values override those defaults for both HA and non-HA pools.
     ApplyRpcTimeoutOverrides(config.client_config,
                              RpcTimeoutConfig::FromEnvironment());
     return config;
@@ -94,11 +114,14 @@ inline RpcClientPool::PoolConfig MakeMasterRpcClientPoolConfig(
  * @brief Client for interacting with the mooncake master service
  */
 class MasterClient {
+    friend class MasterClientTestPeer;
+
    public:
     MasterClient(const UUID& client_id, MasterClientMetric* metrics = nullptr,
                  std::string tenant_id = "default")
-        : client_accessor_(GetStoreRpcClientIoContextPool(),
-                           detail::MakeMasterRpcClientPoolConfig()),
+        : client_accessor_(std::make_shared<RpcClientPool>(
+              GetStoreRpcClientIoContextPool(),
+              detail::MakeMasterRpcClientPoolConfig())),
           ha_control_client_accessor_(
               GetStoreRpcClientIoContextPool(),
               detail::MakeMasterRpcClientPoolConfig(/*ha_enabled=*/true)),
@@ -150,6 +173,12 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& object_keys);
+
+    // Read-only typed existence check; does not grant leases, update
+    // get/cache-hit metrics, or trigger promotion or dynamic replication.
+    [[nodiscard]] std::vector<tl::expected<bool, ErrorCode>>
+    BatchExistKeyByReplicaType(const std::vector<std::string>& object_keys,
+                               ReplicaType replica_type);
 
     /**
      * @brief Probe multiple objects, optionally leasing the last complete
@@ -288,7 +317,8 @@ class MasterClient {
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
     [[nodiscard]] tl::expected<void, ErrorCode> PutEnd(
-        const ObjectMeta& object_meta, ReplicaType replica_type);
+        const ObjectMeta& object_meta, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
 
     /**
      * @brief Ends a put operation for a batch of objects
@@ -297,7 +327,8 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const std::vector<ObjectMeta>& object_metas,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const UUID& dfs_epoch = {});
 
     /**
      * @brief Revokes a put operation
@@ -306,7 +337,8 @@ class MasterClient {
      * @return tl::expected<void, ErrorCode> indicating success/failure
      */
     [[nodiscard]] tl::expected<void, ErrorCode> PutRevoke(
-        const std::string& key, ReplicaType replica_type);
+        const std::string& key, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
 
     /**
      * @brief Revokes a put operation for a batch of objects
@@ -315,7 +347,30 @@ class MasterClient {
      */
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const UUID& dfs_epoch = {});
+
+    // Generation-fenced completion. These carry the DFS allocation a write
+    // owns, so a completion that arrives after the key was rewritten cannot
+    // act on the allocation that replaced it. A completion with no generation
+    // is downgraded to the classic form, because such an allocation came from
+    // a master that predates fencing; a completion that carries one always
+    // uses the V2 form, because only a master which understands it can have
+    // produced the generation in the first place.
+    [[nodiscard]] tl::expected<void, ErrorCode> PutEndV2(
+        const ObjectMetaV2& object_meta, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
+    [[nodiscard]] tl::expected<void, ErrorCode> PutRevokeV2(
+        const RevokeObjectMetaV2& object_meta, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutEndV2(
+        const std::vector<ObjectMetaV2>& object_metas,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const UUID& dfs_epoch = {});
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeV2(
+        const std::vector<RevokeObjectMetaV2>& object_metas,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const UUID& dfs_epoch = {});
 
     /**
      * @brief Starts an upsert operation (insert or update)
@@ -336,16 +391,19 @@ class MasterClient {
                      const ReplicateConfig& config);
 
     [[nodiscard]] tl::expected<void, ErrorCode> UpsertEnd(
-        const ObjectMeta& object_meta, ReplicaType replica_type);
+        const ObjectMeta& object_meta, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
 
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchUpsertEnd(
-        const std::vector<ObjectMeta>& object_metas);
+        const std::vector<ObjectMeta>& object_metas,
+        const UUID& dfs_epoch = {});
 
     [[nodiscard]] tl::expected<void, ErrorCode> UpsertRevoke(
-        const std::string& key, ReplicaType replica_type);
+        const std::string& key, ReplicaType replica_type,
+        const UUID& dfs_epoch = {});
 
     [[nodiscard]] std::vector<tl::expected<void, ErrorCode>> BatchUpsertRevoke(
-        const std::vector<std::string>& keys);
+        const std::vector<std::string>& keys, const UUID& dfs_epoch = {});
 
     /**
      * @brief Removes an object and all its replicas
@@ -479,6 +537,9 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<PingResponse, ErrorCode> Ping();
 
+    [[nodiscard]] tl::expected<void, ErrorCode> ReportServiceMetrics(
+        const ServiceMetricsSnapshot& snapshot);
+
     /**
      * @brief Mounts a local disk segment into the master.
      * @param enable_offloading If true, enables offloading (write-to-file).
@@ -501,6 +562,14 @@ class MasterClient {
      */
     [[nodiscard]] tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
     OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading);
+
+    // Independent of Client/MasterClient lifetime; follows Connect() changes
+    // through the shared pool holder and remains safe during async DFS drain.
+    std::function<tl::expected<UUID, ErrorCode>()> MakeDfsMasterEpochProvider();
+
+    [[nodiscard]] tl::expected<DfsBucketSnapshotResponse, ErrorCode>
+    GetDfsBucketSnapshot(const UUID& client_id, const UUID& last_epoch,
+                         uint64_t last_version);
 
     /**
      * @brief Poll whether master has requested a full SSD clear.
@@ -791,6 +860,10 @@ class MasterClient {
                           const std::string& tenant_id,
                           ReplicaType replica_type);
 
+    [[nodiscard]] std::vector<tl::expected<void, ErrorCode>>
+    BatchInvalidateDfsBuckets(
+        const std::vector<DfsMissingBucketReport>& reports);
+
    private:
     /**
      * @brief Generic RPC invocation helper for single-result operations
@@ -827,7 +900,7 @@ class MasterClient {
     [[nodiscard]] std::vector<tl::expected<ResultType, ErrorCode>>
     invoke_batch_rpc(size_t input_size, Args&&... args);
 
-    RpcClientPool client_accessor_;
+    std::shared_ptr<RpcClientPool> client_accessor_;
     RpcClientPool ha_control_client_accessor_;
     RpcClientPool ha_probe_client_accessor_;
     RpcDrainGuard rpc_drain_;

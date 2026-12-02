@@ -26,6 +26,9 @@ struct DistributedStorageConfig;
 
 class ShardAllocator final : public DfsAllocatorInterface {
    public:
+    // The pre-existing per-key eviction candidate shape. Kept as a distinct
+    // type (rather than reusing the interface's) so the SHARD tests and the
+    // master's shard eviction path continue to compile unchanged.
     struct EvictionCandidate {
         std::string key;
         int shard_idx;
@@ -97,6 +100,7 @@ class ShardAllocator final : public DfsAllocatorInterface {
     void Free(uint64_t offset, uint64_t aligned_size, int shard_idx,
               const std::string& key);
     void UpdateAccess(const std::string& key, int shard_idx, uint64_t offset);
+
     PendingEviction PrepareEviction();
     void CommitPreparedEviction(PendingEviction&& pending);
     void RestorePreparedEviction(PendingEviction&& pending);

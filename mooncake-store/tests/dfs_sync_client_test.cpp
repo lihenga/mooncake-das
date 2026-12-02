@@ -51,6 +51,8 @@ class FailingPosixFsAdapter : public PosixFsAdapter {
 
 class DfsSyncClientTest : public ::testing::Test {
    protected:
+    virtual uint64_t DfsShardCapacity() const { return 16 * 1024 * 1024; }
+
     void SetUp() override {
         root_ = (std::filesystem::temp_directory_path() /
                  ("dfs_sync_client_" + std::to_string(::getpid()) + "_" +
@@ -62,7 +64,8 @@ class DfsSyncClientTest : public ::testing::Test {
         SetEnv("MOONCAKE_DFS_FS_ADAPTER", "posix");
         SetEnv("MOONCAKE_DFS_ROOT_DIR", root_);
         SetEnv("MOONCAKE_DFS_SHARD_COUNT", "2");
-        SetEnv("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+        SetEnv("MOONCAKE_DFS_SHARD_CAPACITY",
+               std::to_string(DfsShardCapacity()));
         SetEnv("MOONCAKE_DFS_ALIGNMENT", "4096");
         SetEnv("MOONCAKE_DFS_EVICTION_ENABLED", "0");
         SetEnv("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
@@ -88,13 +91,14 @@ class DfsSyncClientTest : public ::testing::Test {
         distributed_config.fsdir = root_;
         distributed_config.fs_adapter_type = "posix";
         distributed_config.shard_count = 2;
-        distributed_config.shard_capacity = 16 * 1024 * 1024;
+        distributed_config.shard_capacity = DfsShardCapacity();
         distributed_config.alignment = 4096;
 
         auto adapter = std::make_unique<FailingPosixFsAdapter>();
         adapter_ = adapter.get();
         backend_ = std::make_shared<DistributedStorageBackend>(
-            file_config, distributed_config, std::move(adapter));
+            file_config, distributed_config, std::move(adapter),
+            writer_->GetDfsRootIdentity());
         ASSERT_TRUE(backend_->Init().has_value());
         writer_->SetDfsStorageBackend(backend_);
     }
@@ -237,6 +241,90 @@ class DfsSyncClientTest : public ::testing::Test {
     std::chrono::steady_clock::time_point last_read_lease_deadline_{};
     std::vector<std::pair<std::string, std::optional<std::string>>> saved_env_;
 };
+
+class DfsSyncClientSmallDfsCapacityTest : public DfsSyncClientTest {
+   protected:
+    uint64_t DfsShardCapacity() const override { return 8192; }
+};
+
+TEST_F(DfsSyncClientTest, EnableDfsReplicaEnvOverridesConfig) {
+    for (const std::string& value : {"true", "1"}) {
+        SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", value);
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+        std::string key = "env_dfs_replica_" + value;
+        std::string payload(4096, 'Z');
+        std::vector<Slice> slices{{payload.data(), payload.size()}};
+
+        ASSERT_TRUE(writer_->Put(key, slices, config).has_value());
+        EXPECT_EQ(config.dfs_replica_num, 0);
+        ExpectDfsValue(key, payload);
+    }
+}
+
+TEST_F(DfsSyncClientSmallDfsCapacityTest,
+       BatchPutCompletesWhenForcedDfsAllocationIsExhausted) {
+    SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", "1");
+
+    ReplicateConfig config;
+    config.replica_num = 1;
+    std::vector<int> full_shards;
+    for (int i = 0; i < 32 && full_shards.size() < 2; ++i) {
+        const std::string key = "dfs_fallback_fill_" + std::to_string(i);
+        std::string payload(4096, static_cast<char>('a' + i % 26));
+        std::vector<Slice> slices{{payload.data(), payload.size()}};
+        ASSERT_TRUE(writer_->Put(key, slices, config).has_value());
+
+        auto query = writer_->Query(key);
+        ASSERT_TRUE(query.has_value());
+        for (const auto& replica : query->replicas) {
+            if (!replica.is_dfs_replica()) continue;
+            const int shard_idx = replica.get_dfs_descriptor().shard_idx;
+            bool already_full = false;
+            for (const int filled_shard : full_shards) {
+                if (filled_shard == shard_idx) {
+                    already_full = true;
+                    break;
+                }
+            }
+            if (!already_full) full_shards.push_back(shard_idx);
+        }
+    }
+    ASSERT_EQ(full_shards.size(), 2u);
+
+    const std::string key = "dfs_fallback_batch";
+    std::string payload(4096, 'Z');
+    std::vector<std::string> keys{key};
+    std::vector<std::string> values{payload};
+    auto batched_slices = MakeSlices(values);
+    auto results = writer_->BatchPut(keys, batched_slices, config);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results.front().has_value())
+        << toString(results.front().error());
+
+    auto query = writer_->Query(key);
+    ASSERT_TRUE(query.has_value());
+    ASSERT_EQ(query->replicas.size(), 1u);
+    EXPECT_TRUE(query->replicas.front().is_memory_replica());
+}
+
+TEST_F(DfsSyncClientTest, DisableDfsReplicaEnvLeavesConfigUnchanged) {
+    for (const std::string& value : {"false", "0"}) {
+        SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", value);
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+        std::string key = "env_dfs_replica_disabled_" + value;
+        std::string payload(4096, 'Y');
+        std::vector<Slice> slices{{payload.data(), payload.size()}};
+
+        ASSERT_TRUE(writer_->Put(key, slices, config).has_value());
+        auto query = writer_->Query(key);
+        ASSERT_TRUE(query.has_value());
+        EXPECT_FALSE(query->replicas[0].is_dfs_replica());
+    }
+}
 
 TEST_F(DfsSyncClientTest, PutAndUpsertReturnAfterDfsWrite) {
     const std::string key = "sync_put_upsert";
@@ -419,6 +507,78 @@ TEST_F(DfsSyncClientTest, BatchGetUsesExplicitDfsDescriptors) {
     ASSERT_TRUE(get_results[1].has_value());
     EXPECT_EQ(output[0], values[0]);
     EXPECT_EQ(output[1], values[1]);
+}
+
+TEST_F(DfsSyncClientTest, BatchGetReturnsLeaseExpiredAfterSuccessfulDfsRead) {
+    const std::vector<std::string> keys{"dfs_batch_expired_lease_0",
+                                        "dfs_batch_expired_lease_1"};
+    std::string value(4096, 'L');
+    std::vector<Slice> write_slices{{value.data(), value.size()}};
+    std::vector<QueryResult> queries;
+    std::vector<std::string> output(keys.size(),
+                                    std::string(value.size(), '\0'));
+    std::unordered_map<std::string, std::vector<Slice>> read_slices;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_TRUE(
+            writer_->Put(keys[i], write_slices, DfsConfig()).has_value());
+        auto query = QueryDfsOnly(keys[i]);
+        ASSERT_TRUE(query.has_value());
+        auto replicas = query->replicas;
+        queries.emplace_back(
+            std::move(replicas),
+            std::chrono::steady_clock::now() - std::chrono::seconds(1),
+            query->object_checksum);
+        read_slices[keys[i]] = {{output[i].data(), output[i].size()}};
+    }
+    auto results = writer_->BatchGet(keys, queries, read_slices);
+    ASSERT_EQ(results.size(), keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_FALSE(results[i].has_value());
+        EXPECT_EQ(results[i].error(), ErrorCode::BATCH_GET_LEASE_EXPIRED);
+        EXPECT_EQ(output[i], value);
+    }
+}
+
+TEST_F(DfsSyncClientTest,
+       BatchGetReturnsLeaseExpiredAfterSuccessfulMemoryRead) {
+    SetEnv("MOONCAKE_DFS_FORCE_ONE_REPLICA", "false");
+    const std::string key = "memory_batch_expired_lease";
+    std::string value(4096, 'Q');
+    std::vector<Slice> write_slices{{value.data(), value.size()}};
+    ReplicateConfig config;
+    config.replica_num = 1;
+    ASSERT_TRUE(writer_->Put(key, write_slices, config).has_value());
+
+    auto query = writer_->Query(key);
+    ASSERT_TRUE(query.has_value());
+    std::vector<Replica::Descriptor> replicas;
+    for (const auto& replica : query->replicas) {
+        if (replica.is_memory_replica()) {
+            replicas.push_back(replica);
+        }
+    }
+    ASSERT_EQ(replicas.size(), 1);
+
+    std::vector<QueryResult> queries;
+    queries.emplace_back(
+        std::move(replicas),
+        std::chrono::steady_clock::now() - std::chrono::seconds(1),
+        query->object_checksum);
+    std::string output(value.size(), '\0');
+    std::unordered_map<std::string, std::vector<Slice>> read_slices;
+    read_slices[key] = {{output.data(), output.size()}};
+
+    for (const bool prefer_same_node : {false, true}) {
+        std::memset(output.data(), 0, output.size());
+        auto results =
+            writer_->BatchGet({key}, queries, read_slices, prefer_same_node);
+        ASSERT_EQ(results.size(), 1);
+        ASSERT_FALSE(results[0].has_value());
+        EXPECT_EQ(results[0].error(), prefer_same_node
+                                          ? ErrorCode::LEASE_EXPIRED
+                                          : ErrorCode::BATCH_GET_LEASE_EXPIRED);
+        EXPECT_EQ(output, value);
+    }
 }
 
 TEST_F(DfsSyncClientTest, BatchGetVerifiesDfsChecksum) {

@@ -95,9 +95,43 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
         config.local_buffer_size = AlignUpToOneGiB(config.local_buffer_size);
     }
 
-    config.pinned_restore_arena_size =
-        Environ::ReadOr(Variables::MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES,
-                        config.pinned_restore_arena_size);
+    config.unified_buffer_size = Environ::ReadOr(
+        Variables::MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES,
+        config.unified_buffer_size);
+    config.read_chunk_size = Environ::ReadOr(
+        Variables::MC_STORE_DFS_READ_CHUNK_SIZE_BYTES, config.read_chunk_size);
+    config.write_chunk_size = Environ::ReadOr(
+        Variables::MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES, config.write_chunk_size);
+    config.read_protection_chunks = Environ::ReadOr(
+        Variables::MC_STORE_DFS_READ_PROTECTION_CHUNKS,
+        config.read_protection_chunks);
+    config.write_protection_chunks = Environ::ReadOr(
+        Variables::MC_STORE_DFS_WRITE_PROTECTION_CHUNKS,
+        config.write_protection_chunks);
+    constexpr int64_t kDefaultDfsChunkSize = 1LL * 1024 * 1024 * 1024;
+    if (config.read_chunk_size <= 0) config.read_chunk_size = kDefaultDfsChunkSize;
+    if (config.write_chunk_size <= 0) {
+        config.write_chunk_size = kDefaultDfsChunkSize;
+    }
+    if (config.read_protection_chunks <= 0) config.read_protection_chunks = 4;
+    if (config.write_protection_chunks <= 0) {
+        config.write_protection_chunks = 1;
+    }
+    const auto prefetch_ratio = Environ::ReadOr(
+        Variables::MC_STORE_DFS_PREFETCH_CAPACITY_RATIO,
+        std::to_string(config.prefetch_capacity_ratio));
+    std::istringstream ratio_stream(prefetch_ratio);
+    ratio_stream.imbue(std::locale::classic());
+    double parsed_ratio = 0.0;
+    ratio_stream >> parsed_ratio;
+    if (ratio_stream.fail() || !ratio_stream.eof() ||
+        !std::isfinite(parsed_ratio) || parsed_ratio < 0.0 ||
+        parsed_ratio > 1.0) {
+        LOG(ERROR) << Variables::MC_STORE_DFS_PREFETCH_CAPACITY_RATIO.name
+                   << " must be a number in [0, 1], got " << prefetch_ratio;
+    } else {
+        config.prefetch_capacity_ratio = parsed_ratio;
+    }
 
     const auto legacy_scanmeta_iterator_keys_limit =
         Environ::ReadOr(Variables::MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT,
@@ -164,7 +198,8 @@ FileStorageConfig FileStorageConfig::FromEnvironment() {
     return config;
 }
 
-bool FileStorageConfig::ValidatePath(std::string path) const {
+bool FileStorageConfig::ValidatePath(std::string path,
+                                     bool require_available) const {
     if (path.empty()) {
         LOG(ERROR) << "FileStorageConfig: storage_filepath is invalid";
         return false;
@@ -189,10 +224,36 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
         }
     }
 
+    // Reject an existing symlink even when runtime availability checks are
+    // deferred for distributed storage.
+    struct stat lstat_buf;
+    if (::lstat(path.c_str(), &lstat_buf) == 0 && S_ISLNK(lstat_buf.st_mode)) {
+        LOG(ERROR) << "FileStorageConfig: symbolic link is not allowed: "
+                   << path;
+        return false;
+    }
+
     struct stat stat_buf;
+    const bool path_exists = ::stat(path.c_str(), &stat_buf) == 0;
+    if (!require_available) {
+        if (path_exists && !S_ISDIR(stat_buf.st_mode)) {
+            LOG(ERROR)
+                << "FileStorageConfig: storage_filepath is not a directory: "
+                << path;
+            return false;
+        }
+        if (!path_exists || ::access(path.c_str(), W_OK) != 0) {
+            LOG(WARNING)
+                << "FileStorageConfig: distributed storage_filepath is not "
+                   "currently writable; deferring availability to DFS "
+                   "backend initialization and health probes: "
+                << path;
+        }
+        return true;
+    }
 
     // 3. Use stat() to check if the path exists
-    if (::stat(path.c_str(), &stat_buf) != 0) {
+    if (!path_exists) {
         LOG(ERROR) << "FileStorageConfig: storage_filepath does not exist: "
                    << path;
         return false;
@@ -211,25 +272,17 @@ bool FileStorageConfig::ValidatePath(std::string path) const {
         return false;
     }
 
-    // 4. Additional security: prevent symlink bypass (optional)
-    // Use lstat to avoid automatic dereferencing of symbolic links
-    struct stat lstat_buf;
-    if (::lstat(path.c_str(), &lstat_buf) == 0) {
-        if (S_ISLNK(lstat_buf.st_mode)) {
-            LOG(ERROR) << "FileStorageConfig: symbolic link is not allowed: "
-                       << path;
-            return false;
-        }
-    }
-
     return true;
 }
 
 bool FileStorageConfig::Validate() const {
+    const bool require_storage_path_available =
+        storage_backend_type != StorageBackendType::kDistributed;
     const bool uses_kvcs =
         storage_backend_type == StorageBackendType::kDistributed &&
         DistributedStorageConfig::FromEnvironment().UsesKvcs();
-    if (!uses_kvcs && !ValidatePath(storage_filepath)) {
+    if (!uses_kvcs &&
+        !ValidatePath(storage_filepath, require_storage_path_available)) {
         return false;
     }
     if (total_keys_limit <= 0) {
@@ -240,9 +293,14 @@ bool FileStorageConfig::Validate() const {
         LOG(ERROR) << "FileStorageConfig: total_size_limit should not be zero";
         return false;
     }
-    if (pinned_restore_arena_size < 0) {
-        LOG(ERROR) << "FileStorageConfig: pinned_restore_arena_size must be "
-                      "non-negative";
+    if (unified_buffer_size < 0) {
+        LOG(ERROR) << "FileStorageConfig: unified_buffer_size must be >= 0";
+        return false;
+    }
+    if (!std::isfinite(prefetch_capacity_ratio) ||
+        prefetch_capacity_ratio < 0.0 || prefetch_capacity_ratio > 1.0) {
+        LOG(ERROR) << "FileStorageConfig: prefetch_capacity_ratio must be in "
+                      "[0, 1]";
         return false;
     }
     if (heartbeat_interval_seconds <= 0) {

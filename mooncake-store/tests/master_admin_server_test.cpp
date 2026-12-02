@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "master_config.h"
 #include "master_metric_manager.h"
 #include "rpc_service.h"
+#include "runtime_log_config.h"
 #include "tenant/quota_policy_store.h"
 #include "types.h"
 #include "version.h"
@@ -37,6 +39,26 @@ namespace test {
 
 namespace {
 
+struct HttpErrorResponse {
+    bool success{false};
+    int32_t error_code{0};
+    std::string error_message;
+};
+YLT_REFL(HttpErrorResponse, success, error_code, error_message);
+
+struct HttpDfsFilterModeResponse {
+    bool success{true};
+    uint32_t old_value{0};
+    uint32_t new_value{0};
+};
+YLT_REFL(HttpDfsFilterModeResponse, success, old_value, new_value);
+
+struct HttpDfsBatchTimeoutFixedMsResponse {
+    bool success{true};
+    uint64_t old_value{0};
+    uint64_t new_value{0};
+};
+YLT_REFL(HttpDfsBatchTimeoutFixedMsResponse, success, old_value, new_value);
 struct HttpDfsShardCountResponse {
     bool success{false};
     int shard_count{0};
@@ -138,6 +160,14 @@ struct HttpCreateDrainJobResponse {
 YLT_REFL(HttpCreateDrainJobResponse, success, job_id, status, error_code,
          error_message);
 
+struct HttpLoggingResponse {
+    bool success{false};
+    std::string minloglevel;
+    int vlog_level{0};
+    std::string ylt_severity;
+};
+YLT_REFL(HttpLoggingResponse, success, minloglevel, vlog_level, ylt_severity);
+
 struct HttpQueryDrainJobResponse {
     bool success{false};
     std::string job_id;
@@ -173,13 +203,6 @@ struct HttpSegmentStatusResponse {
 YLT_REFL(HttpSegmentStatusResponse, success, segment, status, status_name,
          error_code, error_message);
 
-struct HttpErrorResponse {
-    bool success{false};
-    int32_t error_code{0};
-    std::string error_message;
-};
-YLT_REFL(HttpErrorResponse, success, error_code, error_message);
-
 struct HttpSegmentsDetailResponse {
     uint64_t total_segments{0};
 };
@@ -195,6 +218,48 @@ std::string WriteTenantQuotaPolicyForTest(
     std::ofstream out(path);
     out << FormatTenantQuotaPolicyYaml(snapshot);
     return path.string();
+}
+
+class ScopedEnvVar {
+   public:
+    ScopedEnvVar(const char* name, const std::string& value) : name_(name) {
+        const char* previous = std::getenv(name_.c_str());
+        if (previous != nullptr) {
+            previous_value_ = previous;
+        }
+        Set(value);
+    }
+
+    ~ScopedEnvVar() {
+        if (previous_value_.has_value()) {
+            ::setenv(name_.c_str(), previous_value_->c_str(), 1);
+        } else {
+            ::unsetenv(name_.c_str());
+        }
+    }
+
+    void Set(const std::string& value) {
+        ::setenv(name_.c_str(), value.c_str(), 1);
+    }
+
+   private:
+    std::string name_;
+    std::optional<std::string> previous_value_;
+};
+
+std::optional<double> ReadMetricValue(const std::string& metrics,
+                                      const std::string& name) {
+    std::istringstream input(metrics);
+    std::string line;
+    while (std::getline(input, line)) {
+        std::istringstream metric_line(line);
+        std::string metric_name;
+        double value = 0;
+        if (metric_line >> metric_name >> value && metric_name == name) {
+            return value;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -249,9 +314,117 @@ class MasterAdminServerTest : public ::testing::Test {
     }
 };
 
-// =========================================================================
-// Always-available endpoint tests
-// =========================================================================
+TEST_F(MasterAdminServerTest, DfsFilterModeRejectsMissingOrInvalidField) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response =
+        HttpPutJson(port, "/api/v1/dfs/filter_mode", R"({"filter_mode":1})");
+    ASSERT_EQ(response.http_status, 200);
+
+    for (const std::string& body :
+         {R"({})", R"({"mode":1})", R"({"filter_mode":2})"}) {
+        response = HttpPutJson(port, "/api/v1/dfs/filter_mode", body);
+        EXPECT_EQ(response.http_status, 400) << body;
+    }
+
+    response = HttpGet(port, "/api/v1/dfs/filter_mode");
+    ASSERT_EQ(response.http_status, 200);
+    HttpDfsFilterModeResponse current;
+    struct_json::from_json(current, response.body);
+    EXPECT_EQ(current.old_value, 1u);
+    EXPECT_EQ(current.new_value, 1u);
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest, DfsBatchTimeoutFixedMsUpdatesRuntimeConfig) {
+    WrappedMasterServiceConfig config;
+    config.default_kv_lease_ttl = 5000;
+    config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(config);
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto response = HttpPutJson(
+        port, "/api/v1/dfs/batch_timeout_fixed_ms",
+        R"({"timeout_ms":12345})");
+    ASSERT_EQ(response.http_status, 200);
+    HttpDfsBatchTimeoutFixedMsResponse updated;
+    struct_json::from_json(updated, response.body);
+    EXPECT_TRUE(updated.success);
+    EXPECT_EQ(updated.new_value, 12345u);
+
+    response = HttpPutJson(port, "/api/v1/dfs/batch_timeout_fixed_ms",
+                           R"({})");
+    EXPECT_EQ(response.http_status, 400);
+
+    response = HttpPutJson(port, "/api/v1/dfs/batch_timeout_fixed_ms",
+                           R"({"timeout_ms":0})");
+    ASSERT_EQ(response.http_status, 200);
+    struct_json::from_json(updated, response.body);
+    EXPECT_EQ(updated.old_value, 12345u);
+    EXPECT_EQ(updated.new_value, 0u);
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest, LoggingEndpointUpdatesRuntimeConfig) {
+    const auto original = GetRuntimeLogConfig();
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    auto response = HttpGet(port, "/api/v1/logging");
+    ASSERT_EQ(response.http_status, 200);
+    HttpLoggingResponse initial;
+    struct_json::from_json(initial, response.body);
+    ASSERT_TRUE(initial.success);
+
+    response = HttpPutJson(
+        port, "/api/v1/logging",
+        R"({"minloglevel":"INFO","vlog_level":1,"ylt_severity":"INFO"})");
+    ASSERT_EQ(response.http_status, 200);
+    HttpLoggingResponse updated;
+    struct_json::from_json(updated, response.body);
+    EXPECT_TRUE(updated.success);
+    EXPECT_EQ(updated.minloglevel, "INFO");
+    EXPECT_EQ(updated.vlog_level, 1);
+    EXPECT_EQ(updated.ylt_severity, "INFO");
+
+    RuntimeLogConfigUpdate restore{
+        .minloglevel = original.minloglevel,
+        .vlog_level = original.vlog_level,
+        .ylt_severity = original.ylt_severity,
+    };
+    std::string error;
+    ASSERT_TRUE(UpdateRuntimeLogConfig(restore, &error)) << error;
+    admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest, LoggingEndpointRejectsInvalidConfig) {
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+
+    auto response = HttpPutJson(port, "/api/v1/logging",
+                                 R"({"vlog_level":3})");
+    EXPECT_EQ(response.http_status, 400);
+    EXPECT_NE(response.body.find("vlog_level"), std::string::npos);
+    admin.Stop();
+}
 
 TEST_F(MasterAdminServerTest, DfsShardCountExpandsAndValidatesRequests) {
     DfsAdminEnvironment env(true);
@@ -404,6 +577,133 @@ TEST_F(MasterAdminServerTest, MetricsEndpointReturns200) {
     EXPECT_NE(resp.body.find("master_"), std::string::npos);
 
     admin.Stop();
+}
+
+TEST_F(MasterAdminServerTest,
+       DfsMetricsFollowServiceAvailabilityAndDelegateLifecycle) {
+    const auto first_root =
+        (std::filesystem::temp_directory_path() /
+         ("mooncake_admin_dfs_metrics_" + UuidToString(generate_uuid())))
+            .string();
+    const auto replacement_root =
+        (std::filesystem::temp_directory_path() /
+         ("mooncake_admin_dfs_metrics_" + UuidToString(generate_uuid())))
+            .string();
+    std::filesystem::create_directories(first_root);
+
+    ScopedEnvVar enable_dfs("MOONCAKE_ENABLE_DFS", "1");
+    ScopedEnvVar allocator_type("MOONCAKE_DFS_ALLOCATOR_TYPE", "shard");
+    ScopedEnvVar fs_adapter("MOONCAKE_DFS_FS_ADAPTER", "posix");
+    ScopedEnvVar root_dir("MOONCAKE_DFS_ROOT_DIR", first_root);
+    ScopedEnvVar shard_count("MOONCAKE_DFS_SHARD_COUNT", "2");
+    ScopedEnvVar shard_capacity("MOONCAKE_DFS_SHARD_CAPACITY", "16777216");
+    ScopedEnvVar alignment("MOONCAKE_DFS_ALIGNMENT", "4096");
+    ScopedEnvVar eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
+    ScopedEnvVar deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
+    ScopedEnvVar single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+
+    const auto make_service = [] {
+        WrappedMasterServiceConfig config;
+        config.default_kv_lease_ttl = 5000;
+        config.enable_metric_reporting = false;
+        return std::make_shared<WrappedMasterService>(config);
+    };
+    const auto add_dfs_object = [](const auto& service, const std::string& key,
+                                   size_t segment_base, uint64_t object_size) {
+        Segment segment;
+        segment.id = generate_uuid();
+        segment.name = key + "_segment";
+        segment.base = segment_base;
+        segment.size = 16 * 1024 * 1024;
+        const UUID client_id = generate_uuid();
+        if (!service->MountSegment(segment, client_id).has_value()) {
+            return false;
+        }
+
+        ReplicateConfig config;
+        config.replica_num = 1;
+        config.dfs_replica_num = 1;
+        const auto put_start =
+            service->PutStart(client_id, key, object_size, config);
+        if (!put_start.has_value()) {
+            return false;
+        }
+        return service
+            ->PutEnd(client_id, ObjectMeta{key, std::nullopt}, ReplicaType::DFS)
+            .has_value();
+    };
+    const auto expect_dfs_metrics = [](const std::string& metrics,
+                                       double expected_capacity,
+                                       bool expect_used) {
+        const auto capacity =
+            ReadMetricValue(metrics, "master_dfs_capacity_bytes");
+        const auto used = ReadMetricValue(metrics, "master_dfs_used_bytes");
+        const auto unlimited =
+            ReadMetricValue(metrics, "master_dfs_capacity_unlimited");
+        ASSERT_TRUE(capacity.has_value());
+        ASSERT_TRUE(used.has_value());
+        ASSERT_TRUE(unlimited.has_value());
+        EXPECT_DOUBLE_EQ(*capacity, expected_capacity);
+        EXPECT_EQ(*unlimited, 0);
+        if (expect_used) {
+            EXPECT_GT(*used, 0);
+        } else {
+            EXPECT_DOUBLE_EQ(*used, 0);
+        }
+    };
+
+    auto service = make_service();
+    ASSERT_TRUE(add_dfs_object(service, "dfs_metrics_lifecycle_first",
+                               0x600000000, 4096));
+    std::weak_ptr<WrappedMasterService> service_lifetime = service;
+
+    const int port = getFreeTcpPort();
+    MasterAdminServer admin(static_cast<uint16_t>(port), false);
+    ASSERT_TRUE(admin.Start());
+    admin.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin.SetServiceDelegate(service);
+    admin.SetServiceAvailable(true);
+
+    auto metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    expect_dfs_metrics(metrics.body, 2 * 16 * 1024 * 1024, true);
+
+    admin.SetServiceAvailable(false);
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    expect_dfs_metrics(metrics.body, 0, false);
+
+    admin.SetServiceAvailable(true);
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    expect_dfs_metrics(metrics.body, 2 * 16 * 1024 * 1024, true);
+
+    service.reset();
+    admin.SetServiceDelegate(nullptr);
+    EXPECT_TRUE(service_lifetime.expired());
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    expect_dfs_metrics(metrics.body, 0, false);
+
+    std::filesystem::create_directories(replacement_root);
+    root_dir.Set(replacement_root);
+    shard_count.Set("1");
+    shard_capacity.Set("8388608");
+    auto replacement = make_service();
+    ASSERT_TRUE(add_dfs_object(replacement, "dfs_metrics_lifecycle_replacement",
+                               0x700000000, 8192));
+    admin.SetServiceDelegate(replacement);
+    admin.SetServiceAvailable(true);
+    metrics = HttpGet(port, "/metrics");
+    ASSERT_EQ(metrics.http_status, 200);
+    expect_dfs_metrics(metrics.body, 8 * 1024 * 1024, true);
+
+    admin.Stop();
+    admin.SetServiceDelegate(nullptr);
+    replacement.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(first_root, ec);
+    std::filesystem::remove_all(replacement_root, ec);
 }
 
 TEST_F(MasterAdminServerTest, MetricsSummaryEndpointReturns200) {

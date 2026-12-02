@@ -1,6 +1,7 @@
 #pragma once
 
 #include <glog/logging.h>
+#include <ylt/struct_pack/compatible.hpp>
 
 #include <boost/functional/hash.hpp>
 #include <boost/locale/utf.hpp>
@@ -30,6 +31,22 @@ namespace mooncake {
  * @brief Globally unique replica identification.
  */
 using ReplicaID = uint64_t;
+
+inline constexpr const char* DirectStorageMetricSource(
+    ReplicaType replica_type) noexcept {
+    switch (replica_type) {
+        case ReplicaType::MEMORY:
+        case ReplicaType::NOF_SSD:
+            return "memory";
+        case ReplicaType::LOCAL_DISK:
+            return "local_disk";
+        case ReplicaType::DISK:
+        case ReplicaType::DFS:
+            return "dfs";
+        default:
+            return "unknown";
+    }
+}
 
 /**
  * @brief Stream operator for ReplicaType
@@ -61,6 +78,12 @@ enum class ReplicaStatus {
     REMOVED,        // Replica has been removed
     FAILED,         // Failed state (can be used for reassignment)
 };
+
+inline const char* DfsReplicaMetricStatus(ReplicaStatus status) {
+    if (status == ReplicaStatus::PROCESSING) return "processing";
+    if (status == ReplicaStatus::COMPLETE) return "complete";
+    return nullptr;
+}
 
 /**
  * @brief Requested soft-pin transition for a Put or Upsert operation.
@@ -139,6 +162,14 @@ struct ReplicateConfig {
         per_key_preferred_hca_names;
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    // Capability bit. A client that can consume a DFS-only topology sets this
+    // so the master may degrade a memory-starved write to its DFS replica
+    // instead of failing it. Clients that predate the field leave it unset and
+    // keep the strict behaviour: they would judge such an object invalid and
+    // revoke it (and, for DFS-only writes, could report success while
+    // publishing nothing). Set by the client when it builds the request, never
+    // by the caller.
+    struct_pack::compatible<bool, 5> supports_dfs_only_fallback;
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
@@ -354,8 +385,29 @@ struct DistributedFSDescriptor {
     uint64_t object_size = 0;
     uint64_t aligned_size = 0;
     int shard_idx = 0;
+    // Master incarnation that issued this location. Filled on RPC responses,
+    // including recovered locations; it is not the persistent bucket identity.
+    struct_pack::compatible<UUID, 2> master_epoch;
+    // Allocation identity within that incarnation. The bucket allocator bumps
+    // it on every reservation, so a descriptor carried back by the client
+    // names one exact allocation. PutEnd/PutRevoke compare it against the
+    // allocation currently published under the key: a write that has been
+    // superseded (its key was replaced after the put-start discard window)
+    // then cannot commit or revoke the allocation that replaced it.
+    //
+    // The version is 5, not the next free slot in this struct (3), because a
+    // nested struct's compatible versions share the enclosing struct's version
+    // space: struct_pack collects them recursively and writes one group per
+    // version. MetadataPayload and StandbyObjectMetadata already use 3 for
+    // object_checksum and 4 for residency_affinity_id, so a field of theirs
+    // here would join those groups and shift what an older reader consumes.
+    struct_pack::compatible<uint64_t, 5> allocation_generation;
+    UUID MasterEpoch() const { return master_epoch.value_or(UUID{}); }
+    uint64_t AllocationGeneration() const {
+        return allocation_generation.value_or(0);
+    }
     YLT_REFL(DistributedFSDescriptor, file_path, offset, object_size,
-             aligned_size, shard_idx);
+             aligned_size, shard_idx, master_epoch, allocation_generation);
 };
 
 struct DfsReplicaData {
@@ -425,6 +477,10 @@ class Replica {
         } else if (is_local_disk_replica()) {
             MasterMetricManager::instance().dec_allocated_file_size(
                 std::get<LocalDiskReplicaData>(data_).object_size);
+        } else if (is_dfs_replica()) {
+            if (const char* metric_status = DfsReplicaMetricStatus(status_)) {
+                MasterMetricManager::instance().dec_dfs_replica(metric_status);
+            }
         }
     }
 
@@ -457,6 +513,12 @@ class Replica {
             } else if (is_local_disk_replica()) {
                 MasterMetricManager::instance().dec_allocated_file_size(
                     std::get<LocalDiskReplicaData>(data_).object_size);
+            } else if (is_dfs_replica()) {
+                if (const char* metric_status =
+                        DfsReplicaMetricStatus(status_)) {
+                    MasterMetricManager::instance().dec_dfs_replica(
+                        metric_status);
+                }
             }
         }
 
@@ -697,6 +759,10 @@ class Replica {
 
     void mark_complete() {
         if (status_ == ReplicaStatus::PROCESSING) {
+            if (is_dfs_replica()) {
+                MasterMetricManager::instance().transition_dfs_replica(
+                    "processing", "complete");
+            }
             status_ = ReplicaStatus::COMPLETE;
         } else if (status_ == ReplicaStatus::COMPLETE) {
             LOG(WARNING) << "Replica already marked as complete";
@@ -707,6 +773,10 @@ class Replica {
 
     void mark_processing() {
         if (status_ == ReplicaStatus::COMPLETE) {
+            if (is_dfs_replica()) {
+                MasterMetricManager::instance().transition_dfs_replica(
+                    "complete", "processing");
+            }
             status_ = ReplicaStatus::PROCESSING;
         } else {
             LOG(ERROR) << "Cannot mark_processing from status: " << status_;
@@ -716,6 +786,13 @@ class Replica {
     void mark_removed() {
         if (status_ == ReplicaStatus::COMPLETE ||
             status_ == ReplicaStatus::PROCESSING) {
+            if (is_dfs_replica()) {
+                if (const char* metric_status =
+                        DfsReplicaMetricStatus(status_)) {
+                    MasterMetricManager::instance().dec_dfs_replica(
+                        metric_status);
+                }
+            }
             status_ = ReplicaStatus::REMOVED;
         } else if (status_ == ReplicaStatus::REMOVED) {
             LOG(WARNING) << "Replica already marked as removed";
@@ -726,6 +803,9 @@ class Replica {
 
     void cancel_remove() {
         if (status_ == ReplicaStatus::REMOVED) {
+            if (is_dfs_replica()) {
+                MasterMetricManager::instance().inc_dfs_replica("complete");
+            }
             status_ = ReplicaStatus::COMPLETE;
         } else {
             LOG(ERROR) << "Cannot cancel_remove from status: " << status_;
@@ -935,7 +1015,11 @@ class Replica {
         : id_(id),
           data_(DfsReplicaData{std::move(descriptor)}),
           status_(status),
-          refcnt_(0) {}
+          refcnt_(0) {
+        if (const char* metric_status = DfsReplicaMetricStatus(status_)) {
+            MasterMetricManager::instance().inc_dfs_replica(metric_status);
+        }
+    }
 
     // Process-wide and monotonic. Standby restores bump it past the max
     // restored id and never roll back: a failed restore keeps the counter

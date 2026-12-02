@@ -1,8 +1,15 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -11,7 +18,9 @@
 #include "config/distributed_storage_config.h"
 #include "fs_adapter.h"
 #include "replica.h"
+#include "storage/distributed/dfs_io_timeout.h"
 #include "storage/distributed/object_storage_adapter.h"
+#include "storage/distributed/dfs_allocator_interface.h"
 #include "storage_backend.h"
 
 namespace mooncake {
@@ -22,6 +31,7 @@ enum class DistributedStorageMode {
     kFileSystem,
     kObjectStorage,
 };
+class ThreadPool;
 
 struct DfsWriteRequest {
     std::string key;
@@ -33,6 +43,10 @@ struct DfsReadRequest {
     std::string key;
     DistributedFSDescriptor descriptor;
     std::vector<Slice> slices;
+    // Owns the allocation addressed by slices. A timed read copies this owner
+    // into its background context so the allocator cannot reuse the memory
+    // before the underlying preadv has really returned.
+    std::shared_ptr<void> buffer_owner;
     // When range_read is set, slices are a window of the value starting at
     // value_offset. Otherwise slices must cover the whole object.
     uint64_t value_offset = 0;
@@ -46,12 +60,19 @@ struct DfsReadRequest {
  * ObjectStorageAdapter for whole-object offload operations. Does not handle
  * eviction.
  */
-class DistributedStorageBackend : public StorageBackendInterface {
+class DistributedStorageBackend
+    : public StorageBackendInterface,
+      public std::enable_shared_from_this<DistributedStorageBackend> {
    public:
     DistributedStorageBackend(
         const FileStorageConfig& file_storage_config,
         const DistributedStorageConfig& distributed_config,
         std::unique_ptr<FileSystemAdapter> fs_adapter);
+    DistributedStorageBackend(
+        const FileStorageConfig& file_storage_config,
+        const DistributedStorageConfig& distributed_config,
+        std::unique_ptr<FileSystemAdapter> fs_adapter,
+        std::string expected_root_identity);
     ~DistributedStorageBackend() override;
 
     // Exactly one adapter must be non-null.
@@ -59,7 +80,8 @@ class DistributedStorageBackend : public StorageBackendInterface {
         const FileStorageConfig& file_storage_config,
         const DistributedStorageConfig& distributed_config,
         std::unique_ptr<FileSystemAdapter> fs_adapter,
-        std::unique_ptr<ObjectStorageAdapter> object_storage_adapter);
+        std::unique_ptr<ObjectStorageAdapter> object_storage_adapter,
+        std::string expected_root_identity = {});
 
     DistributedStorageMode GetStorageMode() const { return storage_mode_; }
 
@@ -67,11 +89,45 @@ class DistributedStorageBackend : public StorageBackendInterface {
         return storage_mode_ == DistributedStorageMode::kObjectStorage;
     }
 
+    // Set the master's path namespace before publishing the backend for I/O.
+    void SetDescriptorRootDir(const std::string& root_dir) {
+        descriptor_root_dir_ = root_dir;
+    }
+
     bool UsesKvcs() const {
         return UsesObjectStorage() && distributed_config_.UsesKvcs();
     }
 
     tl::expected<void, ErrorCode> Init() override;
+
+    // Retry a previously failed initialization. EnsureInitialized waits for
+    // the initializer; TryEnsureInitialized returns unavailable immediately
+    // when another read/write probe is initializing the shared backend.
+    tl::expected<void, ErrorCode> EnsureInitialized();
+    tl::expected<void, ErrorCode> TryEnsureInitialized();
+
+    // Configure before initialization/probes start. Only an empty startup
+    // identity is refreshed; an established identity remains pinned.
+    void SetRootIdentityProvider(
+        std::function<tl::expected<std::string, ErrorCode>()> provider) {
+        root_identity_provider_ = std::move(provider);
+    }
+
+    // Forward per-call positional I/O observations to the adapter. Installed
+    // before I/O starts; without an observer the adapter pays only a null
+    // check per call.
+    void SetIoObserver(FsIoObserver observer) {
+        if (fs_adapter_) fs_adapter_->SetIoObserver(std::move(observer));
+    }
+
+    // Minimal adapter-level probes used by SGLang's health state machine.
+    // These methods never touch business keys.
+    tl::expected<void, ErrorCode> ProbeRead();
+    tl::expected<void, ErrorCode> ProbeWrite();
+
+    [[nodiscard]] bool IsInitialized() const {
+        return initialized_.load(std::memory_order_acquire);
+    }
 
     tl::expected<int64_t, ErrorCode> BatchOffload(
         const std::unordered_map<std::string, std::vector<Slice>>& batch_object,
@@ -103,68 +159,260 @@ class DistributedStorageBackend : public StorageBackendInterface {
             const std::vector<std::string>& keys,
             std::vector<StorageObjectMetadata>& metadatas)>& handler) override;
 
-    // Upper bound on bucket files one BatchWrite/BatchRead holds open at once.
-    static constexpr size_t kMaxOpenBucketsPerBatch = 64;
+    /**
+     * @brief Which DFS space-management mode this backend was configured for.
+     *
+     * The client uses this to choose between the synchronous SHARD write path
+     * and the asynchronous BUCKET one.
+     */
+    DfsAllocatorType GetAllocatorType() const {
+        return distributed_config_.allocator_type;
+    }
+
+    void SetBatchTimeoutFixedMs(uint64_t timeout_ms) {
+        batch_timeout_fixed_ms_.store(timeout_ms, std::memory_order_release);
+    }
+    [[nodiscard]] uint64_t GetBatchTimeoutFixedMs() const {
+        return batch_timeout_fixed_ms_.load(std::memory_order_acquire);
+    }
+
+    tl::expected<size_t, ErrorCode> InvalidateAllBucketFds();
+    // Configured before I/O starts; consulted on epoch changes and cache
+    // misses.
+    void SetMasterEpochProvider(
+        std::function<tl::expected<UUID, ErrorCode>()> provider) {
+        std::unique_lock lock(bucket_epoch_mutex_);
+        master_epoch_provider_ = std::move(provider);
+    }
+    // Observe an epoch before using its bucket locations. The returned guard
+    // keeps a heartbeat or another request from changing epochs during I/O.
+    tl::expected<std::shared_lock<std::shared_mutex>, ErrorCode>
+    AcquireBucketEpoch(const UUID& epoch);
+    tl::expected<size_t, ErrorCode> CleanupStaleBucketFds(
+        const std::vector<int64_t>& active_bucket_ids);
+    tl::expected<bool, ErrorCode> CleanupBucketFd(int64_t bucket_id);
 
    private:
     struct ShardFile {
         std::string path;
-        int fd = -1;
+        int read_fd = -1;
+        std::atomic<int> write_fd{-1};
         std::mutex mutex;
     };
     struct DfsIoOp;
 
     tl::expected<ShardFile*, ErrorCode> GetOrOpenShard(
-        const DistributedFSDescriptor& descriptor);
+        const DistributedFSDescriptor& descriptor, bool write);
     // Validates that file_path is a shard file of the expected capacity located
     // directly under root_dir_, then opens it and returns the descriptor.
     tl::expected<int, ErrorCode> ValidateAndOpenShardFile(
-        const std::string& file_path);
+        const std::string& file_path, bool read_only = false);
     // Reopens a shard's descriptor after an I/O failure. The caller must hold
     // shard.mutex, which serializes all I/O on the shard, so no other thread
     // can be using the old descriptor concurrently. On failure the descriptor
     // is reset to -1 so a later GetOrOpenShard reinitializes it.
-    tl::expected<void, ErrorCode> ReopenShardLocked(ShardFile& shard);
-    tl::expected<int, ErrorCode> OpenBucket(
-        const DistributedFSDescriptor& descriptor);
-    bool UsesBucketAllocator() const;
-    // Preserve per-request bucket handles and shard I/O locking for adapters
-    // that do not opt in to batching.
+    tl::expected<void, ErrorCode> ReopenShardLocked(ShardFile& shard, bool write);
+    // Preserve per-request shard I/O locking for adapters without batching.
     tl::expected<void, ErrorCode> ExecuteSingleIo(DfsIoOp& op, bool write);
-    // Resolve fds for validated ops and submit them through SubmitBatchIo.
-    // Both write failures into results[op.index]. Shard fds come from the
-    // shard cache; bucket fds are opened per batch, at most
-    // kMaxOpenBucketsPerBatch at a time, and closed after their submission.
+    // Cached shard handles remain valid until backend teardown.
     void ExecuteShardBatchIo(
         std::vector<DfsIoOp>& ops,
         std::vector<tl::expected<void, ErrorCode>>& results, bool write);
-    void ExecuteBucketBatchIo(
-        std::vector<DfsIoOp>& ops,
-        std::vector<tl::expected<void, ErrorCode>>& results, bool write);
     // Submits io_requests (io_requests[i] belongs to *io_ops[i]) to the
-    // adapter as one batch. Short transfers are completed when
-    // complete_short_io is set and reported as failures otherwise.
+    // adapter as one batch. Shard short transfers are reported as failures.
     void SubmitBatchIo(const std::vector<FdIoRequest>& io_requests,
                        const std::vector<DfsIoOp*>& io_ops,
                        std::vector<tl::expected<void, ErrorCode>>& results,
-                       bool write, bool complete_short_io);
+                       bool write);
+
+    // BUCKET mode opens bucket data files on demand and caches the handles.
+    // Handles are shared_ptr so an in-flight read/write keeps the fd alive even
+    // if the cache entry is dropped (e.g. after the bucket is evicted). The
+    // allocator assigns each object a unique offset, so concurrent access to a
+    // bucket file never overlaps and needs no lock.
+    struct OpenFileHandle {
+        std::string path;
+        int fd = -1;
+        FileSystemAdapter* adapter = nullptr;
+
+        ~OpenFileHandle() {
+            if (fd >= 0 && adapter != nullptr) {
+                (void)adapter->CloseFile(fd);
+                fd = -1;
+            }
+        }
+    };
+
+    bool IsBucketMode() const {
+        return distributed_config_.allocator_type == DfsAllocatorType::BUCKET;
+    }
+
+    /**
+     * @brief A validated, ready-to-use target for one DFS request.
+     *
+     * `fd` and `mutex` are borrowed: in SHARD mode they belong to the
+     * long-lived ShardFile, in BUCKET mode to `keepalive`, whose shared_ptr
+     * guarantees the fd stays open for the duration of the I/O even if the
+     * cache entry is dropped concurrently. `direct_read` records whether `fd`
+     * is a page-cache-bypassing direct handle so callers can pick the right
+     * read path; in BUCKET mode `mutex` is null because the allocator assigns
+     * each object a non-overlapping offset.
+     */
+    struct ResolvedTarget {
+        int fd = -1;
+        std::mutex* mutex = nullptr;
+        bool direct_read = false;
+        std::shared_ptr<OpenFileHandle> keepalive;
+    };
+
+    tl::expected<ResolvedTarget, ErrorCode> ResolveTarget(
+        const DistributedFSDescriptor& descriptor, const std::string& key,
+        bool for_read = false, bool prefer_direct = false);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteShard(
+        const std::vector<DfsWriteRequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchReadShard(
+        const std::vector<DfsReadRequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchReadBlocking(
+        const std::vector<DfsReadRequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteBucket(
+        const std::vector<DfsWriteRequest>& requests);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteBlocking(
+        const std::vector<DfsWriteRequest>& requests);
+
+    tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode> GetOrOpenBucket(
+        int64_t bucket_id, const UUID& epoch);
+
+    /**
+     * @brief Open/cache the buffered read handle for a bucket data file.
+     *
+     * Only distinct from `GetOrOpenBucket` when the POSIX write context is on:
+     * that mode marks the write handle with an ioctl that skips per-write
+     * mtime updates while retaining range locks, and the mark is a per-fd
+     * property. Serving reads from that same fd would drag the write-only
+     * metadata behavior into the read path, so reads get their own plain
+     * handle. When the mode is off this returns the regular handle and the two
+     * caches stay shared.
+     */
+    tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
+    GetOrOpenBucketForRead(int64_t bucket_id, const UUID& epoch);
+
+    /**
+     * @brief Open/cache the direct (page-cache-bypassing) read handle for a
+     * bucket data file. Returns NOT_SUPPORTED when the adapter has no direct
+     * read path; callers then fall back to the regular handle.
+     */
+    tl::expected<std::shared_ptr<OpenFileHandle>, ErrorCode>
+    GetOrOpenBucketDirect(int64_t bucket_id, const UUID& epoch);
+
+    /**
+     * @brief One contiguous read scheduled as a single task.
+     *
+     * `entries` references the requests covered by this task. For direct,
+     * unmerged reads it contains one entry; for merged bucket reads it may
+     * contain several entries that share one contiguous on-disk run.
+     */
+    struct ReadEntry {
+        size_t request_index = 0;
+        uint64_t value_offset = 0;
+    };
+
+    struct ReadTask {
+        ResolvedTarget target;
+        uint64_t io_offset = 0;
+        uint64_t total_size = 0;
+        bool merged = false;
+        bool direct_read = false;
+        std::vector<ReadEntry> entries;
+    };
+
+    std::vector<ReadTask> PrepareReadTasks(
+        const std::vector<DfsReadRequest>& requests,
+        std::vector<tl::expected<void, ErrorCode>>& results);
+
+    void ExecuteReadTask(const ReadTask& task,
+                         const std::vector<DfsReadRequest>& requests,
+                         std::vector<tl::expected<void, ErrorCode>>& results);
+
+    void ExecuteSingleReadTask(
+        const ReadTask& task, const std::vector<DfsReadRequest>& requests,
+        std::vector<tl::expected<void, ErrorCode>>& results);
+
+    void ExecuteMergedReadTask(
+        const ReadTask& task, const std::vector<DfsReadRequest>& requests,
+        std::vector<tl::expected<void, ErrorCode>>& results);
+
+    void ExecuteReadTasks(
+        const std::vector<ReadTask>& tasks,
+        const std::vector<DfsReadRequest>& requests,
+        std::vector<tl::expected<void, ErrorCode>>& results);
+
+    ErrorCode AcquireInflightReadUntil(
+        uint64_t bytes, std::chrono::steady_clock::time_point deadline);
+    void ReleaseInflightRead(uint64_t bytes);
+    void SetDfsReadTimedOut(bool timed_out);
 
     std::unique_ptr<FileSystemAdapter> fs_adapter_;
     std::unique_ptr<ObjectStorageAdapter> object_storage_adapter_;
     DistributedStorageConfig distributed_config_;
+    std::atomic<uint64_t> batch_timeout_fixed_ms_;
+    std::string expected_root_identity_;
+    std::function<tl::expected<std::string, ErrorCode>()> root_identity_provider_;
     std::string root_dir_;
-    // Create shard entries only from descriptors published by the master.
-    // The cache lock protects lookup/insertion; each shard's mutex protects
-    // initialization (fd stays -1 until opening succeeds) and, for adapters
-    // without batching, positional I/O and reopen-on-failure. fd changes only
-    // under the shard mutex (open or ReopenShardLocked), so adapters that opt
-    // in to batching never reopen and can use the fd concurrently. Entries are
-    // never erased while the backend is running, so callers can retain a
-    // ShardFile pointer after releasing the cache lock.
+    std::string descriptor_root_dir_;
+    std::string health_probe_path_prefix_;
+    std::string active_health_probe_path_;
+    uint64_t health_probe_generation_{0};
+    std::atomic<bool> dfs_read_timed_out_{false};
+    mutable std::mutex inflight_read_mutex_;
+    std::condition_variable inflight_read_cv_;
+    uint64_t inflight_read_batches_{0};
+    uint64_t inflight_read_bytes_{0};
+    std::mutex health_probe_write_mutex_;
+    std::string canonical_root_dir_;
     std::mutex shard_files_mutex_;
     std::unordered_map<int, std::unique_ptr<ShardFile>> shard_files_;
     DistributedStorageMode storage_mode_ = DistributedStorageMode::kFileSystem;
-    bool initialized_ = false;
+
+    std::shared_mutex bucket_epoch_mutex_;
+    std::mutex bucket_epoch_confirmation_mutex_;
+    // Protected by the confirmation mutex; current-epoch cache hits bypass it.
+    std::optional<ErrorCode> bucket_epoch_confirmation_error_;
+    std::chrono::steady_clock::time_point
+        bucket_epoch_confirmation_retry_after_{};
+    UUID bucket_epoch_{};
+    std::set<UUID> retired_bucket_epochs_;
+    std::function<tl::expected<UUID, ErrorCode>()> master_epoch_provider_;
+    mutable std::mutex bucket_cache_mutex_;
+    // bucket id -> handle. The int key replaces a string-keyed lookup so the
+    // common PrepareReadTasks path avoids a hash + lock per request.
+    // Guarded by bucket_cache_mutex_.
+    std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
+        bucket_id_cache_;
+    std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
+        bucket_id_direct_cache_;
+    // Buffered read handles, used only when the POSIX write context is on so a
+    // read never inherits the write handle's ioctl. Empty (and unused) when the
+    // feature is off, where reads keep sharing bucket_id_cache_.
+    std::unordered_map<int64_t, std::shared_ptr<OpenFileHandle>>
+        bucket_id_read_cache_;
+    // Set once the write-context ioctl fails or reports NOT_SUPPORTED. After
+    // that no further open probes the ioctl, so an unsupported or misbehaving
+    // filesystem cannot turn into an open+ioctl storm on every cold bucket.
+    std::atomic<bool> posix_write_context_unavailable_{false};
+    std::unique_ptr<ThreadPool> batch_read_pool_;
+
+    tl::expected<void, ErrorCode> InitBucketModeLocked();
+    tl::expected<void, ErrorCode> InitLocked();
+    tl::expected<void, ErrorCode> ValidateRootIdentity() const;
+    void ResetFailedInitializationLocked();
+
+    mutable std::mutex init_mutex_;
+    std::atomic<bool> initialized_{false};
 };
 
 }  // namespace mooncake

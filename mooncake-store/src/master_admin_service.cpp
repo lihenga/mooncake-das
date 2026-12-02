@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <string_view>
@@ -26,6 +27,7 @@
 #include "allocator.h"
 #include "ha_metric_manager.h"
 #include "master_metric_manager.h"
+#include "runtime_log_config.h"
 #include "rpc_service.h"
 #include "types.h"
 #include "version.h"
@@ -234,6 +236,82 @@ struct HttpTenantQuotaPolicyRequest {
 };
 YLT_REFL(HttpTenantQuotaPolicyRequest, requested_quota_bytes);
 
+struct HttpDfsMaxBucketCountRequest {
+    int64_t max_bucket_count{0};
+};
+YLT_REFL(HttpDfsMaxBucketCountRequest, max_bucket_count);
+
+struct HttpDfsMaxBucketCountResponse {
+    bool success{true};
+    int64_t old_value{0};
+    int64_t new_value{0};
+};
+YLT_REFL(HttpDfsMaxBucketCountResponse, success, old_value, new_value);
+
+struct HttpDfsHeartbeatIntervalRequest {
+    uint32_t interval_seconds{0};
+};
+YLT_REFL(HttpDfsHeartbeatIntervalRequest, interval_seconds);
+
+struct HttpDfsHeartbeatIntervalResponse {
+    bool success{true};
+    uint32_t old_value{0};
+    uint32_t new_value{0};
+};
+YLT_REFL(HttpDfsHeartbeatIntervalResponse, success, old_value, new_value);
+
+struct HttpDfsBatchTimeoutFixedMsRequest {
+    std::optional<uint64_t> timeout_ms;
+};
+YLT_REFL(HttpDfsBatchTimeoutFixedMsRequest, timeout_ms);
+
+struct HttpDfsBatchTimeoutFixedMsResponse {
+    bool success{true};
+    uint64_t old_value{0};
+    uint64_t new_value{0};
+};
+YLT_REFL(HttpDfsBatchTimeoutFixedMsResponse, success, old_value, new_value);
+
+struct HttpDfsFilterModeRequest {
+    std::optional<uint32_t> filter_mode;
+};
+YLT_REFL(HttpDfsFilterModeRequest, filter_mode);
+
+struct HttpDfsFilterModeResponse {
+    bool success{true};
+    uint32_t old_value{0};
+    uint32_t new_value{0};
+};
+YLT_REFL(HttpDfsFilterModeResponse, success, old_value, new_value);
+
+struct HttpLoggingUpdateRequest {
+    std::optional<std::string> minloglevel;
+    std::optional<int> vlog_level;
+    std::optional<std::string> ylt_severity;
+    std::optional<bool> dfs_read_trace;
+};
+YLT_REFL(HttpLoggingUpdateRequest, minloglevel, vlog_level, ylt_severity,
+         dfs_read_trace);
+
+struct HttpLoggingResponse {
+    bool success{true};
+    std::string minloglevel;
+    int vlog_level{0};
+    std::string ylt_severity;
+    bool dfs_read_trace{false};
+};
+YLT_REFL(HttpLoggingResponse, success, minloglevel, vlog_level, ylt_severity,
+         dfs_read_trace);
+
+void FillLoggingResponse(HttpLoggingResponse* response) {
+    const auto config = GetRuntimeLogConfig();
+    response->minloglevel = config.minloglevel;
+    response->vlog_level = config.vlog_level;
+    response->ylt_severity = config.ylt_severity;
+    response->dfs_read_trace = config.dfs_read_trace;
+}
+
+
 tl::expected<std::string, ErrorCode> ParseAdminTenantId(
     coro_http::coro_http_request& req) {
     auto tenant_id_view = req.get_decode_query_value("tenant_id");
@@ -255,6 +333,81 @@ tl::expected<HttpTenantQuotaPolicyRequest, std::string> ParseQuotaPolicyBody(
     } catch (const std::exception& e) {
         return tl::make_unexpected(std::string("Invalid JSON body: ") +
                                    e.what());
+    }
+    return request;
+}
+
+// Buckets are addressed through DistributedFSDescriptor::shard_idx, an int
+// serialized as int32, so the count must stay within int32 range. Keep in
+// sync with kMaxBucketId in storage/distributed/bucket_entry_layout.h.
+constexpr int64_t kDfsMaxBucketCountLimit =
+    static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+
+tl::expected<HttpDfsMaxBucketCountRequest, std::string>
+ParseDfsMaxBucketCountBody(coro_http::coro_http_request& req) {
+    HttpDfsMaxBucketCountRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    if (request.max_bucket_count <= 0) {
+        return tl::make_unexpected(
+            "max_bucket_count must be positive (>0)");
+    }
+    if (request.max_bucket_count > kDfsMaxBucketCountLimit) {
+        return tl::make_unexpected(
+            "max_bucket_count exceeds maximum addressable bucket id (" +
+            std::to_string(kDfsMaxBucketCountLimit) + ")");
+    }
+    return request;
+}
+
+tl::expected<HttpDfsHeartbeatIntervalRequest, std::string>
+ParseDfsHeartbeatIntervalBody(coro_http::coro_http_request& req) {
+    HttpDfsHeartbeatIntervalRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    if (request.interval_seconds == 0) {
+        return tl::make_unexpected("interval_seconds must be positive (>0)");
+    }
+    return request;
+}
+
+tl::expected<HttpDfsBatchTimeoutFixedMsRequest, std::string>
+ParseDfsBatchTimeoutFixedMsBody(coro_http::coro_http_request& req) {
+    HttpDfsBatchTimeoutFixedMsRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    if (!request.timeout_ms.has_value()) {
+        return tl::make_unexpected("timeout_ms is required");
+    }
+    return request;
+}
+
+tl::expected<HttpDfsFilterModeRequest, std::string> ParseDfsFilterModeBody(
+    coro_http::coro_http_request& req) {
+    HttpDfsFilterModeRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        return tl::make_unexpected(std::string("Invalid JSON body: ") +
+                                   e.what());
+    }
+    if (!request.filter_mode.has_value()) {
+        return tl::make_unexpected("filter_mode is required");
+    }
+    if (*request.filter_mode > 1) {
+        return tl::make_unexpected("filter_mode must be 0 or 1");
     }
     return request;
 }
@@ -360,7 +513,9 @@ void MasterAdminServer::SetServiceDelegate(
         clear_storage_metrics = !service_available_;
     }
     if (clear_storage_metrics) {
-        MasterMetricManager::instance().project_storage_usage({});
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage({});
+        metrics.set_dfs_storage_usage(0, 0, false);
     }
 }
 
@@ -373,7 +528,9 @@ void MasterAdminServer::SetServiceAvailable(bool available) {
         service_available = service_available_;
     }
     if (!service_available) {
-        MasterMetricManager::instance().project_storage_usage({});
+        auto& metrics = MasterMetricManager::instance();
+        metrics.project_storage_usage({});
+        metrics.set_dfs_storage_usage(0, 0, false);
     }
 }
 
@@ -563,7 +720,13 @@ void MasterAdminServer::RefreshStorageMetrics() const {
     const auto storage = runtime.service_available && runtime.service
                              ? runtime.service->GetStorageUsageSnapshot()
                              : TieredStorageUsageSnapshot{};
-    MasterMetricManager::instance().project_storage_usage(storage);
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(storage);
+    if (runtime.service_available && runtime.service) {
+        runtime.service->RefreshDfsMetrics();
+    } else {
+        metrics.set_dfs_storage_usage(0, 0, false);
+    }
 }
 
 template <typename Handler>
@@ -1137,6 +1300,16 @@ struct HttpLocalDiskReplicaInfo {
              transport_endpoint);
 };
 
+struct HttpDfsReplicaInfo {
+    std::string file_path;
+    uint64_t offset = 0;
+    uint64_t object_size = 0;
+    uint64_t aligned_size = 0;
+    int shard_idx = 0;
+    YLT_REFL(HttpDfsReplicaInfo, file_path, offset, object_size, aligned_size,
+             shard_idx);
+};
+
 struct HttpBatchQueryKeyResult {
     bool ok{false};
     std::optional<std::string> error;
@@ -1144,9 +1317,10 @@ struct HttpBatchQueryKeyResult {
     std::optional<std::vector<HttpDiskReplicaInfo>> disk_values;
     std::optional<std::vector<HttpLocalDiskReplicaInfo>> local_disk_values;
     std::optional<std::vector<AllocatedBuffer::Descriptor>> nof_values;
+    std::optional<std::vector<HttpDfsReplicaInfo>> dfs_values;
 };
 YLT_REFL(HttpBatchQueryKeyResult, ok, error, values, disk_values,
-         local_disk_values, nof_values);
+         local_disk_values, nof_values, dfs_values);
 
 struct HttpBatchQueryKeysResponse {
     bool success{false};
@@ -1220,6 +1394,17 @@ void MasterAdminServer::HandleBatchQueryKeys(
                     }
                     item.nof_values->emplace_back(
                         replica.get_nof_descriptor().buffer_descriptor);
+                } else if (replica.is_dfs_replica()) {
+                    if (!item.dfs_values.has_value()) {
+                        item.dfs_values = std::vector<HttpDfsReplicaInfo>{};
+                    }
+                    auto& d = replica.get_dfs_descriptor();
+                    item.dfs_values->emplace_back(
+                        HttpDfsReplicaInfo{d.file_path,
+                                           d.offset,
+                                           d.object_size,
+                                           d.aligned_size,
+                                           d.shard_idx});
                 }
             }
             payload.data.emplace(keys[i], std::move(item));
@@ -1429,6 +1614,106 @@ void MasterAdminServer::HandleRemoveAll(coro_http::coro_http_request& req,
     });
 }
 
+void MasterAdminServer::HandleSetDfsMaxBucketCount(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    auto body_result = ParseDfsMaxBucketCountBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result =
+            service->SetDfsMaxBucketCount(body_result->max_bucket_count);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        HttpDfsMaxBucketCountResponse response;
+        response.success = true;
+        response.old_value = result.value();
+        response.new_value = body_result->max_bucket_count;
+        WriteJsonResponse(resp, coro_http::status_type::ok, response);
+    });
+}
+
+void MasterAdminServer::HandleSetDfsHeartbeatInterval(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    auto body_result = ParseDfsHeartbeatIntervalBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SetDfsHeartbeatInterval(
+            body_result->interval_seconds);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        HttpDfsHeartbeatIntervalResponse response;
+        response.old_value = result.value();
+        response.new_value = body_result->interval_seconds;
+        WriteJsonResponse(resp, coro_http::status_type::ok, response);
+    });
+}
+
+void MasterAdminServer::HandleSetDfsBatchTimeoutFixedMs(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    auto body_result = ParseDfsBatchTimeoutFixedMsBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        HttpDfsBatchTimeoutFixedMsResponse response;
+        response.old_value = service->SetDfsBatchTimeoutFixedMs(
+            *body_result->timeout_ms);
+        response.new_value = *body_result->timeout_ms;
+        WriteJsonResponse(resp, coro_http::status_type::ok, response);
+    });
+}
+
+void MasterAdminServer::HandleGetDfsFilterMode(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    WithActiveService(resp, [&](auto service) {
+        const auto current = service->GetDfsFilterMode();
+        WriteJsonResponse(resp, coro_http::status_type::ok,
+                          HttpDfsFilterModeResponse{.old_value = current,
+                                                    .new_value = current});
+    });
+}
+
+void MasterAdminServer::HandleSetDfsFilterMode(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    auto body_result = ParseDfsFilterModeBody(req);
+    if (!body_result.has_value()) {
+        WriteErrorResponse(resp, coro_http::status_type::bad_request,
+                           ErrorCode::INVALID_PARAMS, body_result.error());
+        return;
+    }
+
+    WithActiveService(resp, [&](auto service) {
+        auto result = service->SetDfsFilterMode(*body_result->filter_mode);
+        if (!result.has_value()) {
+            WriteErrorResponse(resp, ErrorCodeToHttpStatus(result.error()),
+                               result.error());
+            return;
+        }
+        WriteJsonResponse(
+            resp, coro_http::status_type::ok,
+            HttpDfsFilterModeResponse{.old_value = result.value(),
+                                      .new_value = *body_result->filter_mode});
+    });
+}
+
 void MasterAdminServer::RegisterHandler() {
     using namespace coro_http;
 
@@ -1562,5 +1847,76 @@ void MasterAdminServer::RegisterHandler() {
         [this](coro_http_request& req, coro_http_response& resp) {
             HandleRemoveAll(req, resp);
         });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/dfs/max_bucket_count",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSetDfsMaxBucketCount(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/dfs/heartbeat_interval",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSetDfsHeartbeatInterval(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/dfs/batch_timeout_fixed_ms",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSetDfsBatchTimeoutFixedMs(req, resp);
+        });
+    http_server_.set_http_handler<GET>(
+        "/api/v1/dfs/filter_mode",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleGetDfsFilterMode(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/dfs/filter_mode",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleSetDfsFilterMode(req, resp);
+        });
+    http_server_.set_http_handler<GET>(
+        "/api/v1/logging",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleGetLogging(req, resp);
+        });
+    http_server_.set_http_handler<PUT>(
+        "/api/v1/logging",
+        [this](coro_http_request& req, coro_http_response& resp) {
+            HandleUpdateLogging(req, resp);
+        });
+}
+
+void MasterAdminServer::HandleGetLogging(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    HttpLoggingResponse response;
+    FillLoggingResponse(&response);
+    WriteJsonResponse(resp, coro_http::status_type::ok, response);
+}
+
+void MasterAdminServer::HandleUpdateLogging(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    HttpLoggingUpdateRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        WriteSimpleErrorResponse(resp, coro_http::status_type::bad_request,
+                                 std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+
+    RuntimeLogConfigUpdate update{
+        .minloglevel = request.minloglevel,
+        .vlog_level = request.vlog_level,
+        .ylt_severity = request.ylt_severity,
+        .dfs_read_trace = request.dfs_read_trace,
+    };
+    std::string error;
+    if (!UpdateRuntimeLogConfig(update, &error)) {
+        WriteSimpleErrorResponse(resp, coro_http::status_type::bad_request,
+                                 std::move(error));
+        return;
+    }
+
+    HttpLoggingResponse response;
+    FillLoggingResponse(&response);
+    WriteJsonResponse(resp, coro_http::status_type::ok, response);
 }
 }  // namespace mooncake

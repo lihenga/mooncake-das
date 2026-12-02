@@ -1,8 +1,12 @@
 #pragma once
 
 #include <utility>
+#include <future>
+#include <thread>
 
 #include "master_service.h"
+#include "immutable_bucket_allocator_test_peer.h"
+#include "storage/distributed/immutable_bucket_allocator.h"
 
 namespace mooncake::test {
 
@@ -12,6 +16,206 @@ namespace mooncake::test {
 // lock order; synchronous drivers must not race their background workers.
 class MasterServiceTestPeer {
    public:
+    static void SetDfsAllocator(MasterService& service,
+                         DfsAllocatorInterface* allocator) {
+        service.dfs_allocator_.store(allocator);
+    }
+
+    static ImmutableBucketAllocator& BucketAllocator(MasterService& service) {
+        return *service.bucket_allocator_;
+    }
+
+    static bool RecoverDfsRoot(MasterService& service, const std::string& root,
+                               const std::string& identity) {
+        return service.RecoverDfsRootAfterReplacement(root, identity);
+    }
+
+    static std::vector<int64_t> GetTrackedDfsBucketIds(MasterService& service) {
+        auto snapshot = service.bucket_allocator_->GetBucketIdSnapshot();
+        return snapshot ? snapshot->bucket_ids : std::vector<int64_t>{};
+    }
+
+    static std::optional<bool> HasDfsReplicaInMetadata(MasterService& service,
+                                                const std::string& key) {
+        std::shared_lock<std::shared_mutex> snapshot_lock(
+            service.master_state_mutex_);
+        MasterService::MetadataAccessorRO accessor(
+            &service,
+            service.MakeObjectIdentityForRequest(key, TenantId::Default()));
+        if (!accessor.Exists()) return std::nullopt;
+        return accessor.Get().HasReplica(
+            [](const Replica& replica) { return replica.is_dfs_replica(); });
+    }
+
+    static void SetDfsRootRecoveryBeforeCommitHook(MasterService& service,
+                                            std::function<void()> hook) {
+        service.dfs_root_recovery_before_commit_hook_ = std::move(hook);
+    }
+
+    static void SetDfsBatchReservationHook(MasterService& service,
+                                    std::function<void()> hook) {
+        service.dfs_batch_reservation_hook_ = std::move(hook);
+    }
+
+    static void SetDfsRootStatErrorForTesting(MasterService& service, int error) {
+        service.dfs_root_stat_error_for_testing_.store(
+            error, std::memory_order_release);
+    }
+
+    static void ReconcileDfsRootFiles(MasterService& service) {
+        service.ReconcileDfsRootFiles();
+    }
+
+    static bool IsDfsEnabled(const MasterService& service) {
+        return service.enable_dfs_.load(std::memory_order_acquire);
+    }
+
+    static bool IsDfsRootRecoveryNeeded(MasterService& service) {
+        std::lock_guard lock(service.dfs_root_guard_mutex_);
+        return service.dfs_root_recovery_needed_;
+    }
+
+    static void RequestMemoryEviction(MasterService& service) {
+        service.need_mem_eviction_ = true;
+    }
+
+    static bool SetProcessingKeyForTest(MasterService& service, const std::string& key, bool processing) {
+        auto hold = WriteObject(service, ObjectIdentity{TenantId::Default(), key});
+        if (!hold) return false;
+        hold->state().is_processing = processing;
+        return true;
+    }
+    static std::optional<std::chrono::system_clock::time_point> GetLeaseTimeoutForTest(
+        MasterService& service, const std::string& key,
+        const TenantId& tenant = TenantId::Default()) {
+        auto hold = ReadObject(service, ObjectIdentity{service.ResolveRequestTenantId(tenant), key});
+        if (!hold) return std::nullopt;
+        SpinLocker lock(&hold->metadata().lock);
+        return hold->metadata().EvictionDeadline();
+    }
+    struct ObjectWriteState {
+        bool is_processing = false;
+        std::optional<uint64_t> checksum;
+        bool has_memory_replica = false;
+        bool has_dfs_replica = false;
+        uint64_t dfs_generation = 0;
+    };
+
+    static std::optional<ObjectWriteState> GetObjectWriteStateForTest(
+        const MasterService& service, const std::string& key,
+        const TenantId& tenant = TenantId::Default()) {
+        auto hold = ReadObject(
+            service,
+            ObjectIdentity{service.ResolveRequestTenantId(tenant), key});
+        if (!hold) return std::nullopt;
+        const auto& metadata = hold->metadata();
+        SpinLocker lock(&metadata.lock);
+        ObjectWriteState state;
+        state.is_processing = hold->state().is_processing;
+        state.checksum = metadata.GetPart(0).checksum();
+        metadata.VisitReplicas(
+            [](const Replica&) { return true; },
+            [&state](const Replica& replica) {
+                state.has_memory_replica =
+                    state.has_memory_replica || replica.is_memory_replica();
+                if (replica.is_dfs_replica()) {
+                    state.has_dfs_replica = true;
+                    state.dfs_generation = replica.get_dfs_descriptor()
+                                               .AllocationGeneration();
+                }
+            });
+        return state;
+    }
+
+    static bool DuringDfsEvictionAfterValidation(MasterService& service, const std::function<void()>& action,
+        bool* physically_freed = nullptr) {
+        bool reached = false;
+        service.dfs_bucket_after_validation_hook_ = [&] {
+            if (reached) return;
+            reached = true;
+            action();
+        };
+        // Hold another shared owner across the entire transaction, including
+        // metadata removal. Any exclusive master commit would deadlock this
+        // deterministic test (bounded by the native test runner's timeout).
+        std::promise<void> held;
+        std::promise<void> release;
+        auto released = release.get_future();
+        std::thread holder([&] {
+            std::shared_lock<std::shared_mutex> lock(
+                service.master_state_mutex_);
+            held.set_value();
+            released.wait();
+        });
+        held.get_future().wait();
+        if (physically_freed) {
+            *physically_freed = service.RunBucketDfsEvictionInternal(true);
+        } else {
+            service.RunDfsEvictionForTesting();
+        }
+        release.set_value();
+        holder.join();
+        service.dfs_bucket_after_validation_hook_ = {};
+        return reached;
+    }
+
+    static void ExpireDfsDeletions(MasterService& service) {
+        ImmutableBucketAllocatorTestPeer::ExpireDeletions(
+            *service.bucket_allocator_);
+    }
+
+    static void PostponeDfsRetry(MasterService& service, int64_t bucket_id) {
+        ImmutableBucketAllocatorTestPeer::PostponeRetry(
+            *service.bucket_allocator_, bucket_id);
+    }
+
+    static size_t RetryDfsDeletions(MasterService& service) {
+        return service.bucket_allocator_->RetryFailedEvictions();
+    }
+
+    static void StopEviction(MasterService& service) {
+        service.eviction_running_ = false;
+        if (service.eviction_thread_.joinable())
+            service.eviction_thread_.join();
+        if (service.dfs_eviction_thread_.joinable())
+            service.dfs_eviction_thread_.join();
+    }
+
+    static bool RunBucketDfsEviction(MasterService& service, bool force_one) {
+        return service.RunBucketDfsEvictionInternal(force_one);
+    }
+
+    static bool RunLowUtilizationBucketEviction(MasterService& service) {
+        return service.RunBucketDfsEvictionInternal(false, std::nullopt, 0.75);
+    }
+
+    static uint64_t GetDfsUsedBytes(MasterService& service) {
+        return service.bucket_allocator_->GetUsedBytes();
+    }
+
+    static size_t DfsEvictionWorkerCount(const MasterService& service) {
+        return service.dfs_eviction_worker_pool_.WorkerCount();
+    }
+
+    static uint64_t DfsEvictionParallelRunCount(const MasterService& service) {
+        return service.dfs_eviction_worker_pool_.ParallelRunCount();
+    }
+
+    static void StopDfsEvictionWorkerPool(MasterService& service) {
+        service.dfs_eviction_worker_pool_.Stop();
+    }
+
+    static bool InvalidateDfsBucket(MasterService& service, int64_t bucket_id) {
+        return service.RunBucketDfsEvictionInternal(false, bucket_id);
+    }
+
+    static bool HasPendingDfsInvalidation(MasterService& service,
+                                          int64_t bucket_id) {
+        std::lock_guard<std::mutex> lock(
+            service.invalidated_dfs_buckets_mutex_);
+        return service.invalidated_dfs_buckets_.contains(bucket_id);
+    }
+
     explicit MasterServiceTestPeer(MasterService& service)
         : service_(service) {}
 

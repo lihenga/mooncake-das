@@ -2,6 +2,8 @@
 #include <array>
 #include <variant>
 #include <map>
+#include <span>
+#include <stdexcept>
 
 #include <ylt/metric/counter.hpp>
 #include <ylt/metric/histogram.hpp>
@@ -285,6 +287,17 @@ class basic_hybrid_histogram : public dynamic_metric {
         bucket_counts_[bucket_index]->inc(labels_value);
     }
 
+    void merge(const std::array<std::string, N>& labels_value,
+               std::span<const uint64_t> bucket_counts, value_type sum) {
+        if (bucket_counts.size() != bucket_counts_.size()) {
+            throw std::invalid_argument("Histogram bucket count mismatch");
+        }
+        sum_->inc(labels_value, sum);
+        for (size_t i = 0; i < bucket_counts.size(); ++i) {
+            bucket_counts_[i]->inc(labels_value, bucket_counts[i]);
+        }
+    }
+
     void clean_expired_label() override {
         sum_->clean_expired_label();
         for (auto& m : bucket_counts_) {
@@ -323,9 +336,6 @@ class basic_hybrid_histogram : public dynamic_metric {
         for (auto& e : value_map) {
             auto& labels_value = e->label;
             auto& value = e->value;
-            if (value == 0) {
-                continue;
-            }
 
             value_str.clear();
             value_type count = 0;
@@ -351,6 +361,9 @@ class basic_hybrid_histogram : public dynamic_metric {
                 value_str.append("\n");
             }
 
+            if (count == 0) {
+                continue;
+            }
             str.append(value_str);
             emitted_any = true;
 
@@ -401,9 +414,6 @@ class basic_hybrid_histogram : public dynamic_metric {
         for (auto& e : value_map) {
             auto& labels_value = e->label;
             auto& value = e->value;
-            if (value == 0) {
-                continue;
-            }
 
             size_t count = 0;
             json_histogram_metric_t metric{};
@@ -420,6 +430,9 @@ class basic_hybrid_histogram : public dynamic_metric {
                         bucket_boundaries_[i],
                         (int64_t)counter->value(labels_value));
                 }
+            }
+            if (count == 0) {
+                continue;
             }
             metric.count = (int64_t)count;
             metric.sum = sum_->value(labels_value);

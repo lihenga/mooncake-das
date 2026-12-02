@@ -1,3 +1,8 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+# Modified by Hygon Information Technology Co., Ltd., 2026.
+
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_subdirectory(cachelib_memory_allocator)
@@ -10,11 +15,15 @@ set(MOONCAKE_STORE_SHARED_SOURCES
     thread_pool.cpp
     etcd_helper.cpp
     uds_transport.cpp
+    ext/shared_library.cpp
+    ext/dfe_loader.cpp
+    ext/ahe_loader.cpp
     config/distributed_storage_config.cpp
     config/rpc_protocol_config.cpp
     config/replica_selection_config.cpp
     config/store_cluster_identity_config.cpp
     storage/distributed/distributed_storage_backend.cpp
+    l4/distributed_storage_backend_l4.cpp
     storage/distributed/posix_fs_adapter.cpp
     common/file_util.cpp
     storage/distributed/kvcs/kvcs_efc_target.cpp
@@ -39,6 +48,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     eviction/report_observers.cpp
     metadata/lease_eviction_index.cpp
     master_service.cpp
+    l4/master_service_l4.cpp
     promotion_candidate_tracker.cpp
     master_store_backend.cpp
     weight_store_manager.cpp
@@ -109,6 +119,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     config/mmap_arena_config.cpp
     common/mmap_buffer.cpp
     client_service.cpp
+    l4/client_service_l4.cpp
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp
@@ -133,8 +144,10 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_buffer.cpp
     aligned_client_buffer.cpp
     real_client.cpp
+    l4/real_client_l4.cpp
     config/registered_pinned_memory_config.cpp
     read_layout.cpp
+    read_plan.cpp
     registered_pinned_memory.cpp
     dummy_client.cpp
     shm_helper.cpp
@@ -375,14 +388,14 @@ endif()
 # configuration so unit tests can exercise it without SPDK; both mooncake_store
 # and mooncake_nof_spdk link it (the latter cannot link mooncake_store — that
 # would be a cycle).
-add_library(mooncake_nof_core STATIC nof/page_registry.cpp
-                                     nof/probe_context_pool.cpp
-                                     config/spdk_controller_config.cpp)
+add_library(
+  mooncake_nof_core STATIC nof/page_registry.cpp nof/probe_context_pool.cpp
+                           config/spdk_controller_config.cpp)
 target_include_directories(mooncake_nof_core
                            PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(mooncake_nof_core
-                      PUBLIC glog::glog yalantinglibs::yalantinglibs
-                             cachelib_memory_allocator mooncake_common)
+target_link_libraries(
+  mooncake_nof_core PUBLIC glog::glog yalantinglibs::yalantinglibs
+                           cachelib_memory_allocator mooncake_common)
 
 if(USE_NOF)
   set(SPDK_INCLUDE_DIR
@@ -476,11 +489,10 @@ if(USE_NOF)
   target_include_directories(
     mooncake_nof_spdk
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SPDK_INCLUDE_DIR}
-            ${DPDK_INCLUDE_DIR})
-  target_link_libraries(mooncake_nof_spdk
-                        PRIVATE ${SPDK_STATIC_LIBS} glog::glog
-                                mooncake_nof_core yalantinglibs::yalantinglibs)
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SPDK_INCLUDE_DIR} ${DPDK_INCLUDE_DIR})
+  target_link_libraries(
+    mooncake_nof_spdk PRIVATE ${SPDK_STATIC_LIBS} glog::glog mooncake_nof_core
+                              yalantinglibs::yalantinglibs)
 
   # spdk_mem_register (SPDK >= 22.05) compile-time probe.
   # CMAKE_TRY_COMPILE_TARGET_TYPE was added in CMake 3.6 (project requires
@@ -489,10 +501,8 @@ if(USE_NOF)
   set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
   include(CheckCXXSourceCompiles)
   set(CMAKE_REQUIRED_INCLUDES ${SPDK_INCLUDE_DIR})
-  check_cxx_source_compiles(
-    "#include <spdk/env.h>
-     int main() { (void)&spdk_mem_register; return 0; }"
-    HAVE_SPDK_MEM_REGISTER)
+  check_cxx_source_compiles("#include <spdk/env.h>
+     int main() { (void)&spdk_mem_register; return 0; }" HAVE_SPDK_MEM_REGISTER)
   unset(CMAKE_REQUIRED_INCLUDES)
   unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
   if(HAVE_SPDK_MEM_REGISTER)
@@ -500,11 +510,10 @@ if(USE_NOF)
                                PRIVATE HAVE_SPDK_MEM_REGISTER=1)
   else()
     message(
-      WARNING
-      "spdk_mem_register not found under ${SPDK_INCLUDE_DIR} "
-      "(SPDK < 22.05?). NoF-over-RDMA user-buffer registration (#3131) "
-      "will remain unfixed: pure-NoF writes over RDMA will fail with "
-      "'No translation for ptr' errors.")
+      WARNING "spdk_mem_register not found under ${SPDK_INCLUDE_DIR} "
+              "(SPDK < 22.05?). NoF-over-RDMA user-buffer registration (#3131) "
+              "will remain unfixed: pure-NoF writes over RDMA will fail with "
+              "'No translation for ptr' errors.")
   endif()
 endif()
 
@@ -770,7 +779,7 @@ endif()
 if(USE_CUDA)
   target_link_libraries(mooncake_store PRIVATE CUDA::cudart)
 elseif(USE_HIP)
-  target_link_libraries(mooncake_store PRIVATE hip::host)
+  target_link_libraries(mooncake_store PRIVATE hip::host ${CMAKE_DL_LIBS})
 endif()
 if(USE_ASCEND
    OR USE_ASCEND_DIRECT

@@ -60,6 +60,7 @@ TEST_F(StandaloneClientTest, PutGetWithoutExternalMaster) {
         /*tenant_id=*/"default",
         /*enable_client_http_server=*/false,
         /*client_http_port=*/DEFAULT_CLIENT_HTTP_PORT,
+        /*enable_dfs_prefetch=*/true,
         /*enable_embedded_master=*/true);
     ASSERT_TRUE(setup.has_value())
         << "Standalone setup should succeed without mooncake_master";
@@ -174,6 +175,7 @@ TEST_P(ReusedTransferEngineTest, PreservesMetadataModeWithoutConnectionString) {
         /*tenant_id=*/"default",
         /*enable_client_http_server=*/false,
         /*client_http_port=*/DEFAULT_CLIENT_HTTP_PORT,
+        /*enable_dfs_prefetch=*/true,
         /*enable_embedded_master=*/false);
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(transfer_engine->getLocalIpAndPort(), endpoint);

@@ -1,12 +1,18 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <chrono>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
 
+#include "types.h"
+#include "service_metrics.h"
+#include "hybrid_metric.h"
+#include "ylt/util/tl/expected.hpp"
 #include "allocator_metric.h"
 #include "ylt/metric/counter.hpp"
 #include "ylt/metric/gauge.hpp"
@@ -17,6 +23,7 @@
 namespace mooncake {
 
 struct TieredStorageUsageSnapshot;
+struct ServiceMetricsSnapshot;
 struct WeightMetadataSnapshot;
 
 class MasterMetricManager {
@@ -39,8 +46,10 @@ class MasterMetricManager {
 
     void inc_mem_cache_hit_nums(int64_t val = 1);
     void inc_file_cache_hit_nums(int64_t val = 1);
+    void inc_dfs_cache_hit_nums(int64_t val = 1);
     void inc_mem_cache_hit_bytes(int64_t val = 1);
     void inc_file_cache_hit_bytes(int64_t val = 1);
+    void inc_dfs_cache_hit_bytes(int64_t val = 1);
     int64_t get_mem_cache_hit_bytes();
     int64_t get_file_cache_hit_bytes();
     void inc_mem_cache_nums(int64_t val = 1);
@@ -69,6 +78,17 @@ class MasterMetricManager {
      * snapshots directly and must not read the resulting gauges.
      */
     void project_storage_usage(const TieredStorageUsageSnapshot& snapshot);
+
+    // Apply a cumulative per-client report exactly once. Repeated identical
+    // sequence numbers are accepted for retry idempotency; stale or conflicting
+    // reports and endpoint changes are rejected.
+    tl::expected<void, ErrorCode> ReportServiceMetrics(
+        const UUID& client_id, const ServiceMetricsSnapshot& snapshot);
+    // Expire pending contributions after 30 seconds without a valid report.
+    // Retain cumulative baselines so reconnects cannot count old I/O twice.
+    void ExpireServiceMetricsPending(
+        std::chrono::steady_clock::time_point now =
+            std::chrono::steady_clock::now());
 
     enum class CacheHitStat {
         MEMORY_HITS,
@@ -128,6 +148,23 @@ class MasterMetricManager {
     // unlimited DFS capacity instead of relying on the gauge value.
     void set_dfs_capacity_unlimited(bool unlimited);
     bool is_dfs_capacity_unlimited() const;
+    void set_dfs_storage_usage(uint64_t capacity_bytes, uint64_t used_bytes,
+                               bool unlimited);
+    void inc_dfs_replica(const std::string& status, int64_t val = 1);
+    void dec_dfs_replica(const std::string& status, int64_t val = 1);
+    void transition_dfs_replica(const std::string& from, const std::string& to);
+    void inc_dfs_replica_skipped_total(const std::string& reason);
+    void add_dfs_bucket_pending_deletion(int64_t count, int64_t bytes);
+    void inc_dfs_bucket_delete_failures();
+    void inc_memory_replica_skipped_total(const std::string& reason);
+    void set_dfs_bucket_pool_state(uint64_t ready_count,
+                                   uint64_t create_inflight,
+                                   uint64_t ready_reserved_bytes);
+    void observe_dfs_bucket_create_latency_us(int64_t latency_us);
+    void inc_dfs_bucket_create_total(const std::string& result);
+    void inc_dfs_bucket_pool_exhausted_total();
+    void observe_dfs_bucket_pool_wait_latency_us(int64_t latency_us);
+    void observe_dfs_bucket_rollover_latency_us(int64_t latency_us);
 
     // DFS Allocator Metrics (projected from the DFS allocator snapshot). These
     // reflect the shard/bucket DFS allocator, distinct from the 3fs/nfs file
@@ -316,6 +353,13 @@ class MasterMetricManager {
     // nof eviction metrics
     void inc_nof_eviction_success(int64_t key_count, int64_t size);
     void inc_nof_eviction_fail();  // not a single object is evicted
+    // DFS bucket eviction metrics
+    void inc_dfs_bucket_eviction_attempts(int64_t val = 1);
+    void inc_dfs_bucket_evictions(int64_t val = 1);
+    void inc_dfs_bucket_low_utilization_eviction_attempts(int64_t val = 1);
+    void inc_dfs_bucket_low_utilization_evictions(int64_t val = 1);
+    void inc_dfs_bucket_evicted_replicas(int64_t val = 1);
+    void inc_dfs_bucket_evicted_bytes(int64_t val = 1);
 
     // Eviction Metrics Getters
     // total eviction metrics
@@ -577,6 +621,17 @@ class MasterMetricManager {
         SummaryCounters counters;
     };
 
+    struct ServiceMetricClientState {
+        std::string endpoint;
+        uint64_t sequence = 0;
+        std::array<uint64_t, 4> dual_write{};
+        uint64_t pending = 0;
+        std::array<uint64_t, 2> read_failures{};
+        ServiceL4Metrics l4;
+        bool pending_active = true;
+        std::chrono::steady_clock::time_point last_report;
+    };
+
     // --- Metric Members ---
     std::mutex summary_snapshot_mutex_;
     SummarySnapshot summary_snapshot_;
@@ -585,6 +640,9 @@ class MasterMetricManager {
     std::set<std::string> projected_mem_segments_;
     std::set<std::string> projected_nof_segments_;
 
+    std::mutex service_metrics_mutex_;
+    std::map<UUID, ServiceMetricClientState> service_metric_clients_;
+    std::map<std::string, int64_t> service_pending_by_endpoint_;
     AllocatorMetric allocator_metric_;
 
     // Memory Storage Metrics
@@ -614,6 +672,23 @@ class MasterMetricManager {
     // File Storage Metrics
     ylt::metric::gauge_t file_allocated_size_;
     ylt::metric::gauge_t file_total_capacity_;
+    ylt::metric::gauge_t dfs_capacity_bytes_;
+    ylt::metric::gauge_t dfs_used_bytes_;
+    ylt::metric::gauge_t dfs_capacity_unlimited_metric_;
+    ylt::metric::dynamic_gauge_1t dfs_replicas_;
+    ylt::metric::dynamic_counter_1t dfs_replica_skipped_total_;
+    ylt::metric::gauge_t dfs_bucket_pending_delete_count_;
+    ylt::metric::gauge_t dfs_bucket_pending_delete_bytes_;
+    ylt::metric::counter_t dfs_bucket_delete_failures_;
+    ylt::metric::dynamic_counter_1t memory_replica_skipped_total_;
+    ylt::metric::gauge_t dfs_bucket_ready_count_;
+    ylt::metric::gauge_t dfs_bucket_create_inflight_;
+    ylt::metric::histogram_t dfs_bucket_create_latency_us_;
+    ylt::metric::dynamic_counter_1t dfs_bucket_create_total_;
+    ylt::metric::counter_t dfs_bucket_pool_exhausted_total_;
+    ylt::metric::histogram_t dfs_bucket_pool_wait_latency_us_;
+    ylt::metric::gauge_t dfs_bucket_ready_reserved_bytes_;
+    ylt::metric::histogram_t dfs_bucket_rollover_latency_us_;
     std::atomic<bool> dfs_capacity_unlimited_{false};
 
     // DFS Allocator Metrics
@@ -723,8 +798,10 @@ class MasterMetricManager {
     // end-to-end request/token-level cache hit ratio.
     ylt::metric::counter_t mem_cache_hit_nums_;
     ylt::metric::counter_t file_cache_hit_nums_;
+    ylt::metric::counter_t dfs_cache_hit_nums_;
     ylt::metric::counter_t mem_cache_hit_bytes_;
     ylt::metric::counter_t file_cache_hit_bytes_;
+    ylt::metric::counter_t dfs_cache_hit_bytes_;
     ylt::metric::gauge_t mem_cache_nums_;
     ylt::metric::gauge_t file_cache_nums_;
 
@@ -757,6 +834,13 @@ class MasterMetricManager {
     ylt::metric::counter_t nof_eviction_attempts_;
     ylt::metric::counter_t nof_evicted_key_count_;
     ylt::metric::counter_t nof_evicted_size_;
+    // DFS bucket eviction metrics
+    ylt::metric::counter_t dfs_bucket_eviction_attempts_;
+    ylt::metric::counter_t dfs_bucket_evictions_;
+    ylt::metric::counter_t dfs_bucket_low_utilization_eviction_attempts_;
+    ylt::metric::counter_t dfs_bucket_low_utilization_evictions_;
+    ylt::metric::counter_t dfs_bucket_evicted_replicas_;
+    ylt::metric::counter_t dfs_bucket_evicted_bytes_;
 
     // PutStart Discard Metrics
     ylt::metric::counter_t put_start_discard_cnt_;
@@ -822,6 +906,16 @@ class MasterMetricManager {
     ylt::metric::counter_t mark_task_to_complete_requests_;
     ylt::metric::counter_t mark_task_to_complete_failures_;
 
+    ylt::metric::dynamic_counter_2t service_dual_write_total_;
+    ylt::metric::dynamic_gauge_1t service_dual_write_pending_;
+    ylt::metric::dynamic_counter_2t service_read_failures_total_;
+    ylt::metric::basic_dynamic_counter<int64_t, 3>
+        service_l4_read_operations_total_;
+    ylt::metric::basic_dynamic_counter<int64_t, 3> service_l4_read_bytes_total_;
+    ylt::metric::hybrid_histogram_3d service_l4_read_duration_seconds_;
+    ylt::metric::dynamic_counter_2t service_l4_restore_ranges_total_;
+    ylt::metric::dynamic_counter_2t service_l4_restore_bytes_total_;
+    ylt::metric::dynamic_gauge_1t service_reporting_clients_;
     ylt::metric::dynamic_gauge_1t weight_revisions_by_availability_;
     ylt::metric::dynamic_gauge_1t weight_revisions_by_residency_;
     ylt::metric::gauge_t weight_active_leases_;

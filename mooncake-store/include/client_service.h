@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <boost/functional/hash.hpp>
 #include <condition_variable>
 #include <functional>
@@ -28,8 +29,13 @@
 #include "count_min_sketch.h"
 #include "local_hot_cache.h"
 #include "pinned_buffer_pool.h"
+#include "client_buffer.h"
 
 namespace mooncake {
+
+namespace test {
+class DfsBucketClientTest;
+}
 
 class PutOperation;
 class DistributedStorageBackend;
@@ -76,6 +82,8 @@ class QueryResult {
  * @brief Client for interacting with the mooncake distributed object store
  */
 class Client {
+    friend class MasterClientTestPeer;
+
    public:
     virtual ~Client();
 
@@ -114,6 +122,12 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    int SetServiceEndpoint(const std::string& endpoint);
+    void RecordServiceReadFailure(ReplicaType replica_type);
+    const std::string& GetDfsRootIdentity() const {
+        return dfs_root_identity_;
+    }
+    tl::expected<std::string, ErrorCode> FetchDfsRootIdentity();
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -283,6 +297,8 @@ class Client {
      * @param object_keys Keys of the objects
      * @param query_results Previously queried object metadata for each key
      * @param slices Map of object keys to their data slices
+     * @param dfs_buffer_owners Optional owners that keep DFS destination
+     * buffers alive until timed-out filesystem reads actually complete
      * @param group_by_target Read exact-size memory replicas on the same
      * segment with one transfer submission. A failed submission or transfer
      * then fails every key in that group. A size mismatch stays per key.
@@ -293,6 +309,23 @@ class Client {
         const std::vector<std::string>& object_keys,
         const std::vector<QueryResult>& query_results,
         std::unordered_map<std::string, std::vector<Slice>>& slices,
+        bool prefer_same_node = false,
+        const std::unordered_map<std::string, std::shared_ptr<void>>*
+            dfs_buffer_owners = nullptr,
+        bool group_by_target = false);
+
+    /**
+     * @brief Transfers data using operation-aligned inputs.
+     *
+     * Unlike the key-indexed overload, this form preserves independent slices
+     * and lifetime owners when object_keys contains duplicate keys.
+     */
+    std::vector<tl::expected<void, ErrorCode>> BatchGet(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::vector<std::vector<Slice>>& batched_slices,
+        bool prefer_same_node = false,
+        const std::vector<std::shared_ptr<void>>* dfs_buffer_owners = nullptr,
         bool group_by_target = false);
 
     /**
@@ -547,6 +580,10 @@ class Client {
      */
     std::vector<tl::expected<bool, ErrorCode>> BatchIsExist(
         const std::vector<std::string>& keys);
+    // Read-only typed existence check; does not grant leases, update
+    // get/cache-hit metrics, or trigger promotion or dynamic replication.
+    std::vector<tl::expected<bool, ErrorCode>> BatchIsExistByReplicaType(
+        const std::vector<std::string>& keys, ReplicaType replica_type);
 
     WeightRpcResult<WeightRevisionMetadata> BeginWeightImport(
         const BeginWeightImportRequest& request);
@@ -662,6 +699,9 @@ class Client {
         bool enable_offloading,
         std::vector<OffloadTaskItem>& offloading_objects);
 
+    tl::expected<DfsBucketSnapshotResponse, ErrorCode> GetDfsBucketSnapshot(
+        const UUID& last_epoch, uint64_t last_version);
+
     tl::expected<bool, ErrorCode> PollRemoveAll();
 
     tl::expected<void, ErrorCode> ReportSsdCapacity(
@@ -764,6 +804,21 @@ class Client {
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
 
+    void SetDfsAccessPolicy(bool allow_read, bool allow_write) {
+        dfs_read_allowed_.store(allow_read, std::memory_order_release);
+        dfs_write_allowed_.store(allow_write, std::memory_order_release);
+    }
+    [[nodiscard]] bool DfsReadAllowed() const {
+        return dfs_read_allowed_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool DfsWriteAllowed() const {
+        return dfs_write_allowed_.load(std::memory_order_acquire);
+    }
+    void SetDfsBatchTimeoutFixedMs(uint64_t timeout_ms);
+    [[nodiscard]] uint64_t GetDfsBatchTimeoutFixedMs() const {
+        return dfs_batch_timeout_fixed_ms_.load(std::memory_order_acquire);
+    }
+
     /**
      * @brief Fetch tasks assigned to a client
      * @param batch_size Number of tasks to fetch
@@ -803,6 +858,63 @@ class Client {
         }
     }
 
+    void ObserveDirectAccess(const std::string& source, bool success,
+                             uint64_t bytes) {
+        if (metrics_ != nullptr) {
+            metrics_->ObserveDirectAccess(source, success, bytes);
+        }
+    }
+
+    [[nodiscard]] bool MetricsEnabled() const { return metrics_ != nullptr; }
+
+    void ObserveUnifiedDfsBufferAllocationFailure(
+        DfsBufferUsageKind kind) {
+        if (metrics_ == nullptr) return;
+        switch (kind) {
+            case DfsBufferUsageKind::kRead:
+                metrics_->unified_buffer_metric.read_allocation_failures.inc();
+                break;
+            case DfsBufferUsageKind::kPrefetch:
+                metrics_->unified_buffer_metric.prefetch_allocation_failures.inc();
+                break;
+            case DfsBufferUsageKind::kWrite:
+                metrics_->unified_buffer_metric.write_allocation_failures.inc();
+                break;
+        }
+    }
+
+    void ObservePrefetchedTokens(uint64_t tokens) {
+        if (metrics_ != nullptr) {
+            metrics_->ObservePrefetchedTokens(tokens);
+        }
+    }
+
+    void ObserveDirectSessionCache(bool hit) {
+        if (metrics_ != nullptr) {
+            metrics_->ObserveDirectSessionCache(hit);
+        }
+    }
+
+    void ObserveL4Read(bool prefetch, bool success, uint64_t bytes,
+                       double duration_seconds);
+
+    void ObserveL4Restore(bool prefetched, uint64_t ranges, uint64_t bytes);
+
+    void ObserveDirectSessionCacheEviction() {
+        if (metrics_ != nullptr) {
+            metrics_->ObserveDirectSessionCacheEviction();
+        }
+    }
+
+    void ObserveDirectIo(const std::string& operation,
+                         const std::string& source, bool success,
+                         uint64_t bytes, double duration_seconds) {
+        if (metrics_ != nullptr) {
+            metrics_->ObserveDirectIo(operation, source, success, bytes,
+                                      duration_seconds);
+        }
+    }
+
     // For Prometheus-style metrics
     tl::expected<std::string, ErrorCode> SerializeMetrics() {
         if (metrics_ == nullptr) {
@@ -827,6 +939,11 @@ class Client {
 
     [[nodiscard]] const std::string& GetProtocol() const { return protocol_; }
 
+    // Called once during RealClient setup to install the unified DFS buffer.
+    void SetUnifiedDfsBuffer(
+        std::shared_ptr<ClientBufferAllocator> allocator, size_t capacity);
+    void SetDfsWriteChunkSize(size_t chunk_size);
+    void SetDfsWriteAlignment(size_t alignment);
     [[nodiscard]] bool HasClassicTransport(const std::string& protocol) const {
         return transfer_engine_ && !transfer_engine_->isUsingTent() &&
                transfer_engine_->getTransport(protocol) != nullptr;
@@ -933,10 +1050,12 @@ class Client {
     // without touching Client internals. Same RPC path as FinalizeBatchPut.
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const std::vector<ObjectMeta>& object_metas,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::vector<UUID>& dfs_epochs = {});
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const std::vector<std::string>& keys,
-        ReplicaType replica_type = ReplicaType::ALL);
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::vector<UUID>& dfs_epochs = {});
 
     // What the dangling-replica probe established for one key. The Put path
     // retries only on kEvicted; the batch-get path also retries on kPresent,
@@ -994,6 +1113,21 @@ class Client {
                                     uint64_t quota_bytes = 0);
 
    private:
+    tl::expected<QueryResult, ErrorCode> PrepareDfsReadRetry(
+        const QueryResult& original, const QueryResult& refreshed);
+    tl::expected<void, ErrorCode> GetImpl(const std::string& object_key,
+                                          const QueryResult& query_result,
+                                          std::vector<Slice>& slices);
+    std::vector<tl::expected<void, ErrorCode>> BatchGetImpl(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::vector<std::vector<Slice>>& batched_slices,
+        bool prefer_same_node,
+        const std::vector<std::shared_ptr<void>>* dfs_buffer_owners,
+        bool group_by_target);
+
+    friend class test::DfsBucketClientTest;
+
     /**
      * @brief Internal helper functions for initialization and data transfer
      */
@@ -1051,7 +1185,7 @@ class Client {
         const Replica::Descriptor& replica_descriptor);
     tl::expected<uint64_t, ErrorCode> ComputeObjectChecksumForSlices(
         const std::string& object_key, const std::vector<Slice>& slices,
-        size_t object_size);
+        size_t object_size, bool staged_for_dfs = false);
 
     void PutToLocalFile(const std::string& object_key,
                         const std::vector<Slice>& slices,
@@ -1105,27 +1239,142 @@ class Client {
      */
     std::vector<PutOperation> CreatePutOperations(
         const std::vector<ObjectKey>& keys,
-        const std::vector<std::vector<Slice>>& batched_slices);
+        const std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config);
     void StartBatchPut(std::vector<PutOperation>& ops,
                        const ReplicateConfig& config);
     void ComputeBatchObjectChecksums(std::vector<PutOperation>& ops);
+    void ComputePutObjectChecksum(PutOperation& op,
+                                  const std::vector<Slice>& slices,
+                                  bool staged_for_dfs = false);
     void StageWriteBuffersForRemoteReplicas(std::vector<PutOperation>& ops,
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
-    void SubmitDfsWrites(std::vector<PutOperation>& ops);
-    void FinalizeBatchPut(std::vector<PutOperation>& ops);
+
+    /**
+     * @brief Perform the DFS writes for a batch.
+     *
+     * In BUCKET mode this stages every slice into task-owned memory and hands
+     * the work to `write_thread_pool_`, so BatchPut does not wait for DFS I/O;
+     * the background task sends PutEnd/PutRevoke itself. In SHARD mode the
+     * write stays synchronous, preserving the upstream contract that a
+     * successful Put means the DFS copy is already durable.
+     *
+     * @param is_upsert Selects UpsertEnd/UpsertRevoke instead of
+     *        PutEnd/PutRevoke for the asynchronous completion.
+     * @param allow_async Set to false to force the synchronous path even in
+     *        BUCKET mode. Used by the upsert paths, whose finalize RPCs act on
+     *        ReplicaType::ALL and would collide with a deferred completion.
+     */
+    void SubmitDfsWrites(std::vector<PutOperation>& ops, bool is_upsert = false,
+                         bool allow_async = true);
+    void SubmitDfsWriteChunk(std::vector<PutOperation>& ops,
+                             const std::vector<size_t>& op_indices,
+                             bool is_upsert, bool allow_async,
+                             std::chrono::steady_clock::time_point deadline =
+                                 std::chrono::steady_clock::time_point::max(),
+                             bool* staging_timed_out = nullptr,
+                             bool* staging_exceeds_limit = nullptr);
+    void FinalizeBatchPut(std::vector<PutOperation>& ops,
+                          bool allow_memory_only_fallback);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
     void FinalizeBatchUpsert(std::vector<PutOperation>& ops);
     std::vector<tl::expected<void, ErrorCode>> CollectResults(
         const std::vector<PutOperation>& ops);
+    void RecordBatchServiceDualWriteMetrics(std::vector<PutOperation>& ops);
 
+    // Callers must pass the configured arena wait (dfs_write_arena_wait_,
+    // derived from MC_STORE_DFS_WRITE_ARENA_WAIT_MS). The default only exists
+    // as a safety net and is not the configured value.
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
-        const std::vector<DistributedFSDescriptor>& descriptors);
+        const std::vector<DistributedFSDescriptor>& descriptors,
+        std::shared_ptr<DistributedStorageBackend> backend = nullptr,
+        std::chrono::milliseconds staging_wait =
+            std::chrono::seconds(10));
 
+    /**
+     * @brief Everything one asynchronous DFS write batch needs, owned outright.
+     *
+     * The background task must not reference the caller's CPU or GPU buffers,
+     * which may be freed or overwritten as soon as BatchPut returns. All slice
+     * bytes are copied into one dynamically allocated unified buffer before the
+     * task is queued, and `slices` points into that buffer.
+     *
+     * `backend` and `staging_buffer` keep all async state alive while the write
+     * is in flight.
+     */
+    struct AsyncDfsWriteContext {
+        struct ServiceDualWriteCompletion {
+            bool eligible = false;
+            bool memory_succeeded = false;
+            size_t requested_dfs_replicas = 0;
+        };
+
+        std::vector<std::string> keys;
+        std::vector<DistributedFSDescriptor> descriptors;
+        std::shared_ptr<ClientBufferAllocator> unified_buffer_allocator;
+        std::optional<BufferHandle> staging_buffer;
+        std::vector<std::vector<Slice>> slices;
+        std::vector<ServiceDualWriteCompletion> service_dual_writes;
+        std::atomic<bool> service_metrics_settled{false};
+        std::atomic<bool> io_completed{false};
+        // Ready before enqueue; every End retry uses the foreground checksum.
+        std::vector<std::optional<uint64_t>> object_checksums;
+        std::shared_ptr<DistributedStorageBackend> backend;
+        bool is_upsert = false;
+        std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::time_point::max();
+
+        void ReleaseStagingBuffer();
+        ~AsyncDfsWriteContext();
+    };
+
+    /**
+     * @brief Copy a batch's slices into context-owned storage.
+     * GPU pointers go through a D2H copy into pinned host memory; host pointers
+     * are memcpy'd. Returns false if any staging step fails.
+     */
+    bool StageDfsWriteData(
+        AsyncDfsWriteContext& context,
+        const std::vector<const std::vector<Slice>*>& slice_lists);
+
+    /**
+     * @brief Run one staged DFS write batch and report the outcome to master.
+     * Executed on `write_thread_pool_`; must only touch context-owned state.
+     */
+    void RunAsyncDfsWrite(std::shared_ptr<AsyncDfsWriteContext> context);
+
+    /**
+     * @brief Wait until every queued asynchronous DFS write has finished.
+     * Called from the destructor before the master client goes away.
+     */
+    void DrainAsyncDfsWrites();
+    void StopDfsWritesAndBufferLogging();
+    void LogUnifiedDfsBufferUsage();
+
+    void StopServiceMetricsReporter();
+    void ServiceMetricsReporterLoop();
+    void RecordServiceDualWrite(bool memory_succeeded, bool dfs_succeeded);
+    void BeginServiceDualWritePending();
+    void CancelServiceDualWritePending();
+    void CompleteServiceDualWrite(bool memory_succeeded,
+                                  bool dfs_succeeded);
+    void CompleteAsyncDfsWriteMetrics(
+        const std::shared_ptr<AsyncDfsWriteContext>& context,
+        const std::vector<ErrorCode>& outcomes);
+    void ExpireAsyncDfsWriteMetrics();
+
+    std::vector<tl::expected<void, ErrorCode>> BatchWriteWhenPreferSameNode(
+        std::vector<PutOperation>& ops, bool is_upsert);
+    std::vector<tl::expected<void, ErrorCode>> BatchGetWhenPreferSameNode(
+        const std::vector<std::string>& object_keys,
+        const std::vector<QueryResult>& query_results,
+        std::vector<std::vector<Slice>>& batched_slices);
+    ReplicateConfig AttachConfig(const ReplicateConfig& config) const;
     ReplicateConfig AttachHostId(const ReplicateConfig& config) const;
     HcaAffinity MakeHcaAffinity() const;
     void AttachHcaAffinity(ReplicateConfig& config,
@@ -1136,9 +1385,15 @@ class Client {
 
     // Client identification
     const UUID client_id_;
+    std::string dfs_root_identity_;
 
-    // Client-side metrics
-    std::unique_ptr<ClientMetric> metrics_;
+    // Client-side metrics. Shared rather than unique because the DFS I/O
+    // observer captures a reference to it: a timed-out BatchGet keeps running
+    // on a detached thread after the foreground call returns, so a late
+    // observation can arrive after ~Client has run. Holding the metric by
+    // value there keeps the object alive until that last I/O finishes and
+    // avoids the callback ever touching this Client.
+    std::shared_ptr<ClientMetric> metrics_;
 
     // Core components
     std::shared_ptr<TransferEngine> transfer_engine_;
@@ -1180,14 +1435,46 @@ class Client {
     const std::string metadata_connstring_;
     const std::string protocol_;
     const bool object_checksum_enabled_;
+    const uint64_t dfs_batch_put_timeout_ms_;
+    std::atomic<uint64_t> dfs_batch_timeout_fixed_ms_;
+    const std::chrono::milliseconds dfs_write_arena_wait_;
+    size_t dfs_write_chunk_size_;
+    size_t dfs_write_alignment_ = 4096;
 
-    // Client persistent thread pool for async operations
-    // Pinned host memory pool for GPU D2H staging (must outlive
-    // write_thread_pool_)
-    std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
+    // Explicitly enabled by the serving application after setup. This reporter
+    // has its own thread and cumulative snapshot, independent of local metrics.
+    mutable std::mutex service_metrics_mutex_;
+    ServiceMetricsSnapshot service_metrics_snapshot_;
+    // Weak references must not extend staging-buffer or physical-I/O lifetime.
+    std::vector<std::weak_ptr<AsyncDfsWriteContext>> service_pending_writes_;
+    std::atomic<bool> service_metrics_report_running_{false};
+    std::thread service_metrics_report_thread_;
+
+    // Unified allocator is owned by FileStorage and retained here while async
+    // BufferHandles are alive.
+    std::shared_ptr<ClientBufferAllocator> unified_buffer_allocator_;
+    size_t unified_buffer_capacity_ = 0;
+    std::shared_ptr<PinnedBufferPool> pinned_buffer_pool_;
+    mutable std::mutex unified_buffer_log_mutex_;
+    std::condition_variable unified_buffer_log_cv_;
+    std::atomic<bool> unified_buffer_log_running_{false};
+    std::thread unified_buffer_log_thread_;
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
+    std::string master_dfs_root_dir_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    // Preserve existing behavior for non-SGLang callers. SGLang explicitly
+    // installs memory-only immediately after setup and before warmup.
+    std::atomic<bool> dfs_read_allowed_{true};
+    std::atomic<bool> dfs_write_allowed_{true};
+
+    // Tracks asynchronous DFS writes so the destructor can drain them before
+    // tearing down the RPC client they report their result through.
+    std::mutex dfs_inflight_mutex_;
+    std::condition_variable dfs_inflight_cv_;
+    size_t dfs_inflight_writes_{0};
+    // Set during destruction: no new async DFS writes are accepted afterwards.
+    std::atomic<bool> dfs_writes_shutting_down_{false};
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of

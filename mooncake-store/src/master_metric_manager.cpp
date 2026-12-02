@@ -3,14 +3,18 @@
 #include <algorithm>
 #include <array>
 #include <glog/logging.h>
+#include <algorithm>
 #include <iomanip>  // For std::fixed, std::setprecision
 #include <limits>   // For std::numeric_limits
 #include <sstream>  // For string building during serialization
 #include <vector>   // Required by histogram serialization
 #include <cmath>
+#include <limits>
 
 #include "common/byte_size.h"
 #include "segment.h"
+#include "utils.h"
+#include "rpc_types.h"
 #include "version.h"
 #include "weight_metadata_store.h"
 
@@ -54,6 +58,56 @@ MasterMetricManager::MasterMetricManager()
           "Total bytes currently allocated for file storage in 3fs/nfs"),
       file_total_capacity_("master_total_file_capacity_bytes",
                            "Total capacity for file storage in 3fs/nfs"),
+      dfs_capacity_bytes_("master_dfs_capacity_bytes",
+                          "Total capacity exposed by the DFS allocator"),
+      dfs_used_bytes_("master_dfs_used_bytes",
+                      "Bytes currently used by the DFS allocator"),
+      dfs_capacity_unlimited_metric_(
+          "master_dfs_capacity_unlimited",
+          "Whether DFS capacity is configured as unlimited"),
+      dfs_replicas_("master_dfs_replicas",
+                    "Current DFS replicas by lifecycle status", {"status"}),
+      dfs_replica_skipped_total_(
+          "master_dfs_replica_skipped_total",
+          "DFS replicas skipped after allocation failure with memory fallback",
+          {"reason"}),
+      dfs_bucket_pending_delete_count_("dfs_bucket_pending_delete_count",
+                                       "Buckets awaiting physical deletion"),
+      dfs_bucket_pending_delete_bytes_(
+          "dfs_bucket_pending_delete_bytes",
+          "Append-offset capacity retained by pending deletions"),
+      dfs_bucket_delete_failures_("dfs_bucket_delete_failures_total",
+                                  "Failed physical bucket deletion attempts"),
+      memory_replica_skipped_total_(
+          "master_memory_replica_skipped_total",
+          "Memory replicas skipped after allocation failure with DFS-only "
+          "fallback",
+          {"reason"}),
+      dfs_bucket_ready_count_("dfs_bucket_ready_count",
+                              "Current number of ready DFS buckets"),
+      dfs_bucket_create_inflight_(
+          "dfs_bucket_create_inflight",
+          "Current number of DFS bucket creations in flight"),
+      dfs_bucket_create_latency_us_(
+          "dfs_bucket_create_latency_us",
+          "DFS bucket data-file preallocation latency in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_bucket_create_total_("dfs_bucket_create_total",
+                               "DFS bucket creation outcomes", {"result"}),
+      dfs_bucket_pool_exhausted_total_(
+          "dfs_bucket_pool_exhausted_total",
+          "Total allocations that found the DFS ready bucket pool empty"),
+      dfs_bucket_pool_wait_latency_us_(
+          "dfs_bucket_pool_wait_latency_us",
+          "Allocation wait latency caused by an empty DFS ready bucket pool",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
+      dfs_bucket_ready_reserved_bytes_(
+          "dfs_bucket_ready_reserved_bytes",
+          "Estimated bytes reserved by ready DFS bucket data files"),
+      dfs_bucket_rollover_latency_us_(
+          "dfs_bucket_rollover_latency_us",
+          "End-to-end DFS active bucket rollover latency in microseconds",
+          {10, 100, 1000, 10000, 100000, 1000000, 10000000, 60000000}),
       dfs_allocated_size_("master_dfs_allocated_bytes",
                           "Total bytes currently allocated by the DFS "
                           "allocator (shard/bucket mode)"),
@@ -74,7 +128,8 @@ MasterMetricManager::MasterMetricManager()
           {4096, 65536, 262144, 1048576, 4194304, 16777216, 67108864}),
       // Initialize cluster metrics
       active_clients_("master_active_clients",
-                      "Total number of active clients"),
+                      "Number of clients with mounted positive-capacity memory "
+                      "segments, deduplicated by client UUID"),
       client_liveness_active_clients_(
           "master_client_liveness_active_clients",
           "Store Client liveness records currently Active"),
@@ -332,12 +387,18 @@ MasterMetricManager::MasterMetricManager()
       file_cache_hit_nums_("file_cache_hit_nums_",
                            "Total number of GetReplicaList results served from "
                            "the SSD cache"),
+      dfs_cache_hit_nums_("dfs_cache_hit_nums_",
+                          "Total number of GetReplicaList results served from "
+                          "the DFS cache"),
       mem_cache_hit_bytes_("mem_cache_hit_bytes_total",
                            "Total bytes of GetReplicaList results served from "
                            "the memory pool"),
       file_cache_hit_bytes_("file_cache_hit_bytes_total",
                             "Total bytes of GetReplicaList results served from "
                             "the SSD cache"),
+      dfs_cache_hit_bytes_("dfs_cache_hit_bytes_total",
+                           "Total bytes of GetReplicaList results served from "
+                           "the DFS cache"),
       mem_cache_nums_("mem_cache_nums_",
                       "Current number of cached values in the memory pool"),
       file_cache_nums_("file_cache_nums_",
@@ -380,6 +441,24 @@ MasterMetricManager::MasterMetricManager()
                              "Total number of keys evicted in nof"),
       nof_evicted_size_("master_evicted_size_bytes_nof",
                         "Total bytes of evicted objects in nof"),
+      // DFS bucket eviction
+      dfs_bucket_eviction_attempts_(
+          "master_dfs_bucket_eviction_attempts_total",
+          "Total number of DFS bucket eviction attempts"),
+      dfs_bucket_evictions_("master_dfs_bucket_evictions_total",
+                            "Total number of DFS buckets evicted"),
+      dfs_bucket_low_utilization_eviction_attempts_(
+          "master_dfs_bucket_low_utilization_eviction_attempts_total",
+          "Total low-utilization DFS bucket eviction attempts"),
+      dfs_bucket_low_utilization_evictions_(
+          "master_dfs_bucket_low_utilization_evictions_total",
+          "Total low-utilization DFS buckets evicted"),
+      dfs_bucket_evicted_replicas_(
+          "master_dfs_bucket_evicted_replicas_total",
+          "Total number of DFS replicas removed by bucket eviction"),
+      dfs_bucket_evicted_bytes_("master_dfs_bucket_evicted_bytes_total",
+                                "Total bytes of DFS replicas removed by "
+                                "bucket eviction"),
 
       // Initialize Discarded Replicas Counters
       put_start_discard_cnt_("master_put_start_discard_cnt",
@@ -543,6 +622,45 @@ MasterMetricManager::MasterMetricManager()
       mark_task_to_complete_failures_(
           "master_update_task_failures_total",
           "Total number of failed MarkTaskToComplete requests"),
+      service_dual_write_total_(
+          "mooncake_master_service_dual_write_total",
+          "Foreground dual-replica write outcomes by service endpoint",
+          {"service_endpoint", "outcome"}),
+      service_dual_write_pending_("mooncake_master_service_dual_write_pending",
+                                  "Foreground dual-replica writes awaiting DFS "
+                                  "outcome or write deadline",
+                                  {"service_endpoint"}),
+      service_read_failures_total_(
+          "mooncake_master_service_read_failures_total",
+          "Foreground key transfer failures by selected replica tier",
+          {"service_endpoint", "replica_type"}),
+      service_l4_read_operations_total_(
+          "mooncake_master_service_l4_read_operations_total",
+          "Reported DFS BatchGet calls by service endpoint",
+          {"service_endpoint", "mode", "result"}),
+      service_l4_read_bytes_total_(
+          "mooncake_master_service_l4_read_bytes_total",
+          "Reported successfully read DFS bytes by service endpoint",
+          {"service_endpoint", "mode", "result"}),
+      service_l4_read_duration_seconds_(
+          "mooncake_master_service_l4_read_duration_seconds",
+          "Reported DFS BatchGet duration in seconds by service endpoint",
+          {kL4ReadLatencySecondsBuckets.begin(),
+           kL4ReadLatencySecondsBuckets.end()},
+          {}, {"service_endpoint", "mode", "result"}),
+      service_l4_restore_ranges_total_(
+          "mooncake_master_service_l4_restore_ranges_total",
+          "Reported successfully restored DFS ranges by service endpoint",
+          {"service_endpoint", "mode"}),
+      service_l4_restore_bytes_total_(
+          "mooncake_master_service_l4_restore_bytes_total",
+          "Reported successfully restored DFS payload bytes by service "
+          "endpoint",
+          {"service_endpoint", "mode"}),
+      service_reporting_clients_("mooncake_master_service_reporting_clients",
+                                 "Clients with an accepted service metrics "
+                                 "report in the last 30 seconds",
+                                 {"service_endpoint"}),
       weight_revisions_by_availability_(
           "master_weight_revisions",
           "Current managed weight revisions by availability", {"availability"}),
@@ -572,6 +690,210 @@ MasterMetricManager::MasterMetricManager()
     build_info_.update(1);
 }
 
+tl::expected<void, ErrorCode> MasterMetricManager::ReportServiceMetrics(
+    const UUID& client_id, const ServiceMetricsSnapshot& snapshot) {
+    if (snapshot.service_endpoint.empty() || snapshot.sequence == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    const std::array<uint64_t, 4> dual_write{
+        snapshot.dual_write_both_success,
+        snapshot.dual_write_memory_only,
+        snapshot.dual_write_dfs_only,
+        snapshot.dual_write_neither_success};
+    const std::array<uint64_t, 2> read_failures{
+        snapshot.read_failures_memory, snapshot.read_failures_dfs};
+    const std::array<const char*, 4> outcomes{
+        "both_success", "memory_only", "dfs_only", "neither_success"};
+    const std::array<const char*, 2> replica_types{"memory", "dfs"};
+
+    std::lock_guard<std::mutex> lock(service_metrics_mutex_);
+    auto client_it = service_metric_clients_.find(client_id);
+    const ServiceMetricClientState* previous =
+        client_it == service_metric_clients_.end() ? nullptr : &client_it->second;
+    if (previous && previous->endpoint != snapshot.service_endpoint) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    if (previous && snapshot.sequence == previous->sequence) {
+        if (dual_write != previous->dual_write ||
+            read_failures != previous->read_failures ||
+            snapshot.dual_write_pending != previous->pending ||
+            snapshot.l4 != previous->l4) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+    if (previous && snapshot.sequence < previous->sequence) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+
+    std::array<uint64_t, 4> dual_delta{};
+    std::array<uint64_t, 2> read_delta{};
+    for (size_t i = 0; i < dual_write.size(); ++i) {
+        const uint64_t old_value = previous ? previous->dual_write[i] : 0;
+        if (dual_write[i] < old_value ||
+            dual_write[i] - old_value >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        dual_delta[i] = dual_write[i] - old_value;
+    }
+    for (size_t i = 0; i < read_failures.size(); ++i) {
+        const uint64_t old_value = previous ? previous->read_failures[i] : 0;
+        if (read_failures[i] < old_value ||
+            read_failures[i] - old_value >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        read_delta[i] = read_failures[i] - old_value;
+    }
+
+    ServiceL4Metrics l4_delta;
+    const ServiceL4Metrics empty_l4;
+    const auto& old_l4 = previous ? previous->l4 : empty_l4;
+    auto counter_delta = [](const auto& current, const auto& old, auto& delta) {
+        for (size_t i = 0; i < current.size(); ++i) {
+            if (current[i] < old[i] ||
+                current[i] - old[i] >
+                    static_cast<uint64_t>(
+                        std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            delta[i] = current[i] - old[i];
+        }
+        return true;
+    };
+    if (!counter_delta(snapshot.l4.read_operations, old_l4.read_operations,
+                       l4_delta.read_operations) ||
+        !counter_delta(snapshot.l4.read_bytes, old_l4.read_bytes,
+                       l4_delta.read_bytes) ||
+        !counter_delta(snapshot.l4.read_duration_us, old_l4.read_duration_us,
+                       l4_delta.read_duration_us) ||
+        !counter_delta(snapshot.l4.restore_ranges, old_l4.restore_ranges,
+                       l4_delta.restore_ranges) ||
+        !counter_delta(snapshot.l4.restore_bytes, old_l4.restore_bytes,
+                       l4_delta.restore_bytes)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (size_t i = 0; i < snapshot.l4.read_operations.size(); ++i) {
+        if (!counter_delta(snapshot.l4.read_duration_buckets[i],
+                           old_l4.read_duration_buckets[i],
+                           l4_delta.read_duration_buckets[i])) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        uint64_t observations = 0;
+        for (const auto count : snapshot.l4.read_duration_buckets[i]) {
+            if (count > snapshot.l4.read_operations[i] - observations) {
+                return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+            }
+            observations += count;
+        }
+        if (observations != snapshot.l4.read_operations[i] ||
+            (l4_delta.read_operations[i] == 0 &&
+             (l4_delta.read_bytes[i] != 0 ||
+              l4_delta.read_duration_us[i] != 0))) {
+            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+        }
+    }
+
+    if (snapshot.dual_write_pending >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    auto& endpoint_pending =
+        service_pending_by_endpoint_[snapshot.service_endpoint];
+    const int64_t old_client_pending =
+        previous && previous->pending_active
+            ? static_cast<int64_t>(previous->pending)
+            : 0;
+    const int64_t new_client_pending =
+        static_cast<int64_t>(snapshot.dual_write_pending);
+    if (endpoint_pending < old_client_pending ||
+        new_client_pending >
+            std::numeric_limits<int64_t>::max() -
+                (endpoint_pending - old_client_pending)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const int64_t new_endpoint_pending = endpoint_pending - old_client_pending +
+                                        new_client_pending;
+
+    // Initialize every outcome series on the first accepted report for an
+    // endpoint so zero-count outcomes remain visible in Prometheus output.
+    for (const char* outcome : outcomes) {
+        service_dual_write_total_.inc({snapshot.service_endpoint, outcome}, 0);
+    }
+    for (const char* replica_type : replica_types) {
+        service_read_failures_total_.inc(
+            {snapshot.service_endpoint, replica_type}, 0);
+    }
+    for (size_t i = 0; i < dual_delta.size(); ++i) {
+        if (dual_delta[i] != 0) {
+            service_dual_write_total_.inc(
+                {snapshot.service_endpoint, outcomes[i]},
+                static_cast<int64_t>(dual_delta[i]));
+        }
+    }
+    for (size_t i = 0; i < read_delta.size(); ++i) {
+        if (read_delta[i] != 0) {
+            service_read_failures_total_.inc(
+                {snapshot.service_endpoint, replica_types[i]},
+                static_cast<int64_t>(read_delta[i]));
+        }
+    }
+    for (size_t i = 0; i < l4_delta.read_operations.size(); ++i) {
+        const std::array<std::string, 3> labels = {
+            snapshot.service_endpoint, i < 2 ? "prefetch" : "on_demand",
+            i % 2 == 0 ? "success" : "failure"};
+        service_l4_read_operations_total_.inc(labels,
+                                              l4_delta.read_operations[i]);
+        service_l4_read_bytes_total_.inc(labels, l4_delta.read_bytes[i]);
+        if (l4_delta.read_operations[i] != 0) {
+            service_l4_read_duration_seconds_.merge(
+                labels, l4_delta.read_duration_buckets[i],
+                static_cast<double>(l4_delta.read_duration_us[i]) / 1e6);
+        }
+    }
+    for (size_t i = 0; i < l4_delta.restore_bytes.size(); ++i) {
+        const std::array<std::string, 2> labels = {
+            snapshot.service_endpoint, i == 0 ? "prefetched" : "on_demand"};
+        service_l4_restore_ranges_total_.inc(labels,
+                                             l4_delta.restore_ranges[i]);
+        service_l4_restore_bytes_total_.inc(labels, l4_delta.restore_bytes[i]);
+    }
+    if (!previous || !previous->pending_active) {
+        service_reporting_clients_.inc({snapshot.service_endpoint}, 1);
+    }
+    endpoint_pending = new_endpoint_pending;
+    service_dual_write_pending_.update({snapshot.service_endpoint},
+                                       new_endpoint_pending);
+
+    ServiceMetricClientState state;
+    state.endpoint = snapshot.service_endpoint;
+    state.sequence = snapshot.sequence;
+    state.dual_write = dual_write;
+    state.pending = snapshot.dual_write_pending;
+    state.read_failures = read_failures;
+    state.l4 = snapshot.l4;
+    state.last_report = std::chrono::steady_clock::now();
+    service_metric_clients_[client_id] = std::move(state);
+    return {};
+}
+
+void MasterMetricManager::ExpireServiceMetricsPending(
+    std::chrono::steady_clock::time_point now) {
+    std::lock_guard<std::mutex> lock(service_metrics_mutex_);
+    for (auto& [client_id, state] : service_metric_clients_) {
+        if (!state.pending_active ||
+            now - state.last_report < std::chrono::seconds(30)) {
+            continue;
+        }
+        auto& pending = service_pending_by_endpoint_.at(state.endpoint);
+        pending -= static_cast<int64_t>(state.pending);
+        service_dual_write_pending_.update({state.endpoint}, pending);
+        state.pending_active = false;
+        service_reporting_clients_.dec({state.endpoint}, 1);
+    }
+}
+
 // --- Metric Interface Methods ---
 
 void MasterMetricManager::update_metrics_for_zero_output() {
@@ -580,6 +902,25 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     mem_total_capacity_.update(0);
     file_allocated_size_.update(0);
     file_total_capacity_.update(0);
+    dfs_capacity_bytes_.update(0);
+    dfs_used_bytes_.update(0);
+    dfs_capacity_unlimited_metric_.update(0);
+    dfs_replicas_.update({"processing"}, 0);
+    dfs_replicas_.update({"complete"}, 0);
+    dfs_replica_skipped_total_.inc({"FILE_OPEN_FAIL"}, 0);
+    dfs_replica_skipped_total_.inc({"FILE_WRITE_FAIL"}, 0);
+    dfs_replica_skipped_total_.inc({"NO_AVAILABLE_HANDLE"}, 0);
+    dfs_bucket_pending_delete_count_.update(0);
+    dfs_bucket_pending_delete_bytes_.update(0);
+    dfs_bucket_delete_failures_.inc(0);
+    memory_replica_skipped_total_.inc({"NO_AVAILABLE_HANDLE"}, 0);
+    dfs_bucket_ready_count_.update(0);
+    dfs_bucket_create_inflight_.update(0);
+    dfs_bucket_create_total_.inc({"success"}, 0);
+    dfs_bucket_create_total_.inc({"failure"}, 0);
+    dfs_bucket_create_total_.inc({"discarded"}, 0);
+    dfs_bucket_pool_exhausted_total_.inc(0);
+    dfs_bucket_ready_reserved_bytes_.update(0);
     dfs_allocated_size_.update(0);
     dfs_total_capacity_.update(0);
     dfs_file_count_.update(0);
@@ -719,8 +1060,10 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     // Update Store-observed cache reuse metrics
     mem_cache_hit_nums_.inc(0);
     file_cache_hit_nums_.inc(0);
+    dfs_cache_hit_nums_.inc(0);
     mem_cache_hit_bytes_.inc(0);
     file_cache_hit_bytes_.inc(0);
+    dfs_cache_hit_bytes_.inc(0);
     valid_get_nums_.inc(0);
     total_get_nums_.inc(0);
 
@@ -729,15 +1072,19 @@ void MasterMetricManager::update_metrics_for_zero_output() {
     eviction_attempts_.inc(0);
     evicted_key_count_.inc(0);
     evicted_size_.inc(0);
+    dfs_bucket_eviction_attempts_.inc(0);
+    dfs_bucket_evictions_.inc(0);
+    dfs_bucket_low_utilization_eviction_attempts_.inc(0);
+    dfs_bucket_low_utilization_evictions_.inc(0);
+    dfs_bucket_evicted_replicas_.inc(0);
+    dfs_bucket_evicted_bytes_.inc(0);
 
     // Update PutStart Discard Metrics
     put_start_discard_cnt_.inc(0);
     put_start_release_cnt_.inc(0);
 
-    // Update Histogram (use observe(0) to mark as changed)
-    value_size_distribution_.observe(0);
-    client_offboarding_duration_ms_.observe(0);
-    nof_heartbeat_probe_latency_ms_.observe(0);
+    // Histograms remain absent until a real observation; observe(0) would
+    // fabricate a sample and bias counts and latency distributions.
 
     // Note: dynamic_gauge_1t (mem_allocated_size_per_segment_ and
     // mem_total_capacity_per_segment_) are not initialized here because they
@@ -942,6 +1289,96 @@ bool MasterMetricManager::is_dfs_capacity_unlimited() const {
     return dfs_capacity_unlimited_;
 }
 
+void MasterMetricManager::set_dfs_storage_usage(uint64_t capacity_bytes,
+                                                uint64_t used_bytes,
+                                                bool unlimited) {
+    const auto clamp = [](uint64_t value) {
+        return static_cast<int64_t>(std::min<uint64_t>(
+            value, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    };
+    dfs_capacity_bytes_.update(clamp(capacity_bytes));
+    dfs_used_bytes_.update(clamp(used_bytes));
+    dfs_capacity_unlimited_metric_.update(unlimited ? 1 : 0);
+}
+
+void MasterMetricManager::inc_dfs_replica(const std::string& status,
+                                          int64_t val) {
+    dfs_replicas_.inc({status}, val);
+}
+
+void MasterMetricManager::dec_dfs_replica(const std::string& status,
+                                          int64_t val) {
+    dfs_replicas_.dec({status}, val);
+}
+
+void MasterMetricManager::transition_dfs_replica(const std::string& from,
+                                                 const std::string& to) {
+    dfs_replicas_.dec({from});
+    dfs_replicas_.inc({to});
+}
+
+void MasterMetricManager::inc_dfs_replica_skipped_total(
+    const std::string& reason) {
+    dfs_replica_skipped_total_.inc({reason});
+}
+
+void MasterMetricManager::add_dfs_bucket_pending_deletion(int64_t count,
+                                                          int64_t bytes) {
+    if (count < 0)
+        dfs_bucket_pending_delete_count_.dec(-count);
+    else
+        dfs_bucket_pending_delete_count_.inc(count);
+    if (bytes < 0)
+        dfs_bucket_pending_delete_bytes_.dec(-bytes);
+    else
+        dfs_bucket_pending_delete_bytes_.inc(bytes);
+}
+
+void MasterMetricManager::inc_dfs_bucket_delete_failures() {
+    dfs_bucket_delete_failures_.inc();
+}
+
+void MasterMetricManager::inc_memory_replica_skipped_total(
+    const std::string& reason) {
+    memory_replica_skipped_total_.inc({reason});
+}
+
+void MasterMetricManager::set_dfs_bucket_pool_state(
+    uint64_t ready_count, uint64_t create_inflight,
+    uint64_t ready_reserved_bytes) {
+    const auto clamp = [](uint64_t value) {
+        return static_cast<int64_t>(std::min<uint64_t>(
+            value, static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+    };
+    dfs_bucket_ready_count_.update(clamp(ready_count));
+    dfs_bucket_create_inflight_.update(clamp(create_inflight));
+    dfs_bucket_ready_reserved_bytes_.update(clamp(ready_reserved_bytes));
+}
+
+void MasterMetricManager::observe_dfs_bucket_create_latency_us(
+    int64_t latency_us) {
+    dfs_bucket_create_latency_us_.observe(latency_us);
+}
+
+void MasterMetricManager::inc_dfs_bucket_create_total(
+    const std::string& result) {
+    dfs_bucket_create_total_.inc({result});
+}
+
+void MasterMetricManager::inc_dfs_bucket_pool_exhausted_total() {
+    dfs_bucket_pool_exhausted_total_.inc();
+}
+
+void MasterMetricManager::observe_dfs_bucket_pool_wait_latency_us(
+    int64_t latency_us) {
+    dfs_bucket_pool_wait_latency_us_.observe(latency_us);
+}
+
+void MasterMetricManager::observe_dfs_bucket_rollover_latency_us(
+    int64_t latency_us) {
+    dfs_bucket_rollover_latency_us_.observe(latency_us);
+}
+
 int64_t MasterMetricManager::get_allocated_file_size() {
     return file_allocated_size_.value();
 }
@@ -1091,11 +1528,17 @@ void MasterMetricManager::inc_mem_cache_hit_nums(int64_t val) {
 void MasterMetricManager::inc_file_cache_hit_nums(int64_t val) {
     file_cache_hit_nums_.inc(val);
 }
+void MasterMetricManager::inc_dfs_cache_hit_nums(int64_t val) {
+    dfs_cache_hit_nums_.inc(val);
+}
 void MasterMetricManager::inc_mem_cache_hit_bytes(int64_t val) {
     mem_cache_hit_bytes_.inc(val);
 }
 void MasterMetricManager::inc_file_cache_hit_bytes(int64_t val) {
     file_cache_hit_bytes_.inc(val);
+}
+void MasterMetricManager::inc_dfs_cache_hit_bytes(int64_t val) {
+    dfs_cache_hit_bytes_.inc(val);
 }
 int64_t MasterMetricManager::get_mem_cache_hit_bytes() {
     return mem_cache_hit_bytes_.value();
@@ -1767,6 +2210,32 @@ void MasterMetricManager::inc_nof_eviction_fail() {
     nof_eviction_attempts_.inc();
 }
 
+void MasterMetricManager::inc_dfs_bucket_eviction_attempts(int64_t val) {
+    dfs_bucket_eviction_attempts_.inc(val);
+}
+
+void MasterMetricManager::inc_dfs_bucket_evictions(int64_t val) {
+    dfs_bucket_evictions_.inc(val);
+}
+
+void MasterMetricManager::inc_dfs_bucket_low_utilization_eviction_attempts(
+    int64_t val) {
+    dfs_bucket_low_utilization_eviction_attempts_.inc(val);
+}
+
+void MasterMetricManager::inc_dfs_bucket_low_utilization_evictions(
+    int64_t val) {
+    dfs_bucket_low_utilization_evictions_.inc(val);
+}
+
+void MasterMetricManager::inc_dfs_bucket_evicted_replicas(int64_t val) {
+    dfs_bucket_evicted_replicas_.inc(val);
+}
+
+void MasterMetricManager::inc_dfs_bucket_evicted_bytes(int64_t val) {
+    dfs_bucket_evicted_bytes_.inc(val);
+}
+
 int64_t MasterMetricManager::get_eviction_success() {
     return eviction_success_.value();
 }
@@ -2125,6 +2594,8 @@ int64_t MasterMetricManager::get_weight_reconciliation_failures() {
 
 // --- Serialization ---
 std::string MasterMetricManager::serialize_metrics() {
+    // Report liveness also covers zero-segment clients without storage pings.
+    ExpireServiceMetricsPending();
     // Note: Following Prometheus style, metrics with value 0 that haven't
     // changed will not be included in the output. If all metrics are 0 and
     // unchanged, this function will return an empty string.
@@ -2153,6 +2624,23 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(nof_total_capacity_per_segment_);
     serialize_metric(file_allocated_size_);
     serialize_metric(file_total_capacity_);
+    serialize_metric(dfs_capacity_bytes_);
+    serialize_metric(dfs_used_bytes_);
+    serialize_metric(dfs_capacity_unlimited_metric_);
+    serialize_metric(dfs_replicas_);
+    serialize_metric(dfs_replica_skipped_total_);
+    serialize_metric(dfs_bucket_pending_delete_count_);
+    serialize_metric(dfs_bucket_pending_delete_bytes_);
+    serialize_metric(dfs_bucket_delete_failures_);
+    serialize_metric(memory_replica_skipped_total_);
+    serialize_metric(dfs_bucket_ready_count_);
+    serialize_metric(dfs_bucket_create_inflight_);
+    serialize_metric(dfs_bucket_create_latency_us_);
+    serialize_metric(dfs_bucket_create_total_);
+    serialize_metric(dfs_bucket_pool_exhausted_total_);
+    serialize_metric(dfs_bucket_pool_wait_latency_us_);
+    serialize_metric(dfs_bucket_ready_reserved_bytes_);
+    serialize_metric(dfs_bucket_rollover_latency_us_);
     serialize_metric(dfs_allocated_size_);
     serialize_metric(dfs_total_capacity_);
     serialize_metric(dfs_file_count_);
@@ -2287,8 +2775,10 @@ std::string MasterMetricManager::serialize_metrics() {
     // Serialize Store-observed cache reuse metrics
     serialize_metric(mem_cache_hit_nums_);
     serialize_metric(file_cache_hit_nums_);
+    serialize_metric(dfs_cache_hit_nums_);
     serialize_metric(mem_cache_hit_bytes_);
     serialize_metric(file_cache_hit_bytes_);
+    serialize_metric(dfs_cache_hit_bytes_);
     serialize_metric(mem_cache_nums_);
     serialize_metric(file_cache_nums_);
     serialize_metric(valid_get_nums_);
@@ -2307,6 +2797,12 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(nof_eviction_attempts_);
     serialize_metric(nof_evicted_key_count_);
     serialize_metric(nof_evicted_size_);
+    serialize_metric(dfs_bucket_eviction_attempts_);
+    serialize_metric(dfs_bucket_evictions_);
+    serialize_metric(dfs_bucket_low_utilization_eviction_attempts_);
+    serialize_metric(dfs_bucket_low_utilization_evictions_);
+    serialize_metric(dfs_bucket_evicted_replicas_);
+    serialize_metric(dfs_bucket_evicted_bytes_);
 
     // Serialize PutStart Discard Metrics
     serialize_metric(put_start_discard_cnt_);
@@ -2320,6 +2816,7 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(promotion_completed_bytes_);
     serialize_metric(promotion_expired_);
     serialize_metric(promotion_failed_);
+    serialize_metric(promotion_execution_gave_up_);
     serialize_metric(promotion_cancelled_);
     serialize_metric(promotion_rejected_frequency_);
     serialize_metric(promotion_rejected_watermark_);
@@ -2345,6 +2842,17 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(weight_oldest_operation_age_ms_);
     serialize_metric(weight_reconciliation_failures_);
     serialize_metric(build_info_);
+
+    // Serialize per-service physical I/O metrics.
+    serialize_metric(service_dual_write_total_);
+    serialize_metric(service_dual_write_pending_);
+    serialize_metric(service_read_failures_total_);
+    serialize_metric(service_l4_read_operations_total_);
+    serialize_metric(service_l4_read_bytes_total_);
+    serialize_metric(service_l4_read_duration_seconds_);
+    serialize_metric(service_l4_restore_ranges_total_);
+    serialize_metric(service_l4_restore_bytes_total_);
+    serialize_metric(service_reporting_clients_);
 
     return ss.str();
 }

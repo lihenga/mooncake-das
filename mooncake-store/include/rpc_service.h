@@ -60,9 +60,17 @@ class WrappedMasterService {
     tl::expected<MasterMetricManager::CacheHitStatDict, ErrorCode>
     CalcCacheStats();
 
+    void RefreshDfsMetrics() const;
+
     std::vector<tl::expected<bool, ErrorCode>> BatchExistKey(
         const std::vector<std::string>& keys,
         const std::string& tenant_id = "default");
+
+    // Read-only typed existence check; does not grant leases, update
+    // get/cache-hit metrics, or trigger promotion or dynamic replication.
+    std::vector<tl::expected<bool, ErrorCode>> BatchExistKeyByReplicaType(
+        const std::vector<std::string>& keys,
+        const std::string& tenant_id, ReplicaType replica_type);
 
     std::vector<tl::expected<bool, ErrorCode>> BatchProbeKey(
         const GrantLeasePolicy& policy, const std::vector<std::string>& keys,
@@ -108,12 +116,12 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> PutEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     tl::expected<void, ErrorCode> PutRevoke(
         const UUID& client_id, const std::string& key,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
     BatchPutStart(const UUID& client_id, const std::vector<std::string>& keys,
@@ -124,12 +132,37 @@ class WrappedMasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchPutEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     std::vector<tl::expected<void, ErrorCode>> BatchPutRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
+
+    // Generation-fenced completion RPCs. A client sends these only for a
+    // completion that carries a DFS allocation generation, which only this
+    // master's bucket allocator produces, so an older master never sees them
+    // and an older client never sends them.
+    tl::expected<void, ErrorCode> PutEndV2(
+        const UUID& client_id, const ObjectMetaV2& object_meta,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
+
+    tl::expected<void, ErrorCode> PutRevokeV2(
+        const UUID& client_id, const RevokeObjectMetaV2& object_meta,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutEndV2(
+        const UUID& client_id, const std::vector<ObjectMetaV2>& object_metas,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
+
+    std::vector<tl::expected<void, ErrorCode>> BatchPutRevokeV2(
+        const UUID& client_id,
+        const std::vector<RevokeObjectMetaV2>& object_metas,
+        ReplicaType replica_type = ReplicaType::ALL,
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     tl::expected<std::vector<Replica::Descriptor>, ErrorCode> UpsertStart(
         const UUID& client_id, const std::string& key,
@@ -139,12 +172,12 @@ class WrappedMasterService {
     tl::expected<void, ErrorCode> UpsertEnd(
         const UUID& client_id, const ObjectMeta& object_meta,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     tl::expected<void, ErrorCode> UpsertRevoke(
         const UUID& client_id, const std::string& key,
         ReplicaType replica_type = ReplicaType::ALL,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
     BatchUpsertStart(const UUID& client_id,
@@ -155,11 +188,11 @@ class WrappedMasterService {
 
     std::vector<tl::expected<void, ErrorCode>> BatchUpsertEnd(
         const UUID& client_id, const std::vector<ObjectMeta>& object_metas,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     std::vector<tl::expected<void, ErrorCode>> BatchUpsertRevoke(
         const UUID& client_id, const std::vector<std::string>& keys,
-        const std::string& tenant_id = "default");
+        const std::string& tenant_id = "default", const UUID& dfs_epoch = {});
 
     tl::expected<void, ErrorCode> Remove(
         const std::string& key, bool force = false,
@@ -214,6 +247,9 @@ class WrappedMasterService {
 
     tl::expected<PingResponse, ErrorCode> Ping(const UUID& client_id);
 
+    tl::expected<void, ErrorCode> ReportServiceMetrics(
+        const UUID& client_id, const ServiceMetricsSnapshot& snapshot);
+
     tl::expected<std::string, ErrorCode> ServiceReady();
 
     [[nodiscard]] TieredStorageUsageSnapshot GetStorageUsageSnapshot() const;
@@ -227,6 +263,20 @@ class WrappedMasterService {
     tl::expected<std::optional<TenantQuotaSnapshot>, ErrorCode>
     DeleteTenantQuotaPolicy(const std::string& tenant_id);
     tl::expected<uint64_t, ErrorCode> GetTenantQuotaAllocatableCapacityBytes();
+
+    /**
+     * @brief Dynamically set the max_bucket_count of the DFS bucket allocator.
+     *
+     * Only valid in BUCKET mode; returns UNAVAILABLE_IN_CURRENT_MODE otherwise.
+     * @return the previous max_bucket_count on success.
+     */
+    tl::expected<int64_t, ErrorCode> SetDfsMaxBucketCount(
+        int64_t new_max_bucket_count);
+    tl::expected<uint32_t, ErrorCode> SetDfsHeartbeatInterval(
+        uint32_t new_interval_seconds);
+    uint64_t SetDfsBatchTimeoutFixedMs(uint64_t new_timeout_ms);
+    tl::expected<uint8_t, ErrorCode> SetDfsFilterMode(uint8_t new_filter_mode);
+    uint8_t GetDfsFilterMode() const;
 
     tl::expected<std::vector<std::string>, ErrorCode> GetAllKeysForAdmin();
 
@@ -246,6 +296,11 @@ class WrappedMasterService {
 
     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
     OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading);
+
+    tl::expected<UUID, ErrorCode> GetDfsMasterEpoch();
+
+    tl::expected<DfsBucketSnapshotResponse, ErrorCode> GetDfsBucketSnapshot(
+        const UUID& client_id, const UUID& last_epoch, uint64_t last_version);
 
     tl::expected<bool, ErrorCode> PollRemoveAll(const UUID& client_id);
 
@@ -428,6 +483,11 @@ class WrappedMasterService {
     std::vector<tl::expected<void, ErrorCode>> BatchEvictDiskReplica(
         const UUID& client_id, const std::vector<std::string>& keys,
         const std::string& tenant_id, ReplicaType replica_type);
+
+    std::vector<tl::expected<void, ErrorCode>> BatchInvalidateDfsBuckets(
+        const UUID& client_id,
+        const std::vector<DfsMissingBucketReport>& reports,
+        const std::string& tenant_id);
 
     bool KvEventsEnabled() const;
     KvEventPublisher::Stats GetKvEventStats() const;

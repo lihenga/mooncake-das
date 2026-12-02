@@ -554,7 +554,12 @@ class FileStorageTest : public ::testing::Test {
         UnsetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR");
         UnsetEnv("MOONCAKE_OFFLOAD_FILE_STORAGE_PATH");
         UnsetEnv("MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES");
-        UnsetEnv("MC_STORE_PINNED_RESTORE_ARENA_SIZE_BYTES");
+        UnsetEnv("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES");
+        UnsetEnv("MC_STORE_DFS_READ_CHUNK_SIZE_BYTES");
+        UnsetEnv("MC_STORE_DFS_WRITE_CHUNK_SIZE_BYTES");
+        UnsetEnv("MC_STORE_DFS_READ_PROTECTION_CHUNKS");
+        UnsetEnv("MC_STORE_DFS_WRITE_PROTECTION_CHUNKS");
+        UnsetEnv("MC_STORE_DFS_PREFETCH_CAPACITY_RATIO");
         UnsetEnv("MOONCAKE_OFFLOAD_SCANMETA_ITERATOR_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_SCANMETA_ITERATOR_KEYS_LIMIT");
         UnsetEnv("MOONCAKE_OFFLOAD_BUCKET_KEYS_LIMIT");
@@ -607,9 +612,23 @@ class FileStorageTest : public ::testing::Test {
     }
 
     void SetPinnedRestoreArena(FileStorage& fileStorage, void* address,
-                               size_t size) {
+                               size_t size, void* device_address = nullptr) {
         fileStorage.pinned_restore_arena_allocator_ =
-            ClientBufferAllocator::create(address, size);
+            ClientBufferAllocator::create(address, size, "", device_address);
+    }
+
+    void SetUnifiedArena(FileStorage& fileStorage, void* address, size_t size,
+                         void* device_address = nullptr) {
+        fileStorage.pinned_restore_arena_ =
+            std::make_shared<PinnedBufferPool::Buffer>();
+        fileStorage.pinned_restore_arena_->data = static_cast<char*>(address);
+        fileStorage.pinned_restore_arena_->capacity = size;
+        fileStorage.pinned_restore_arena_->device_data = device_address;
+        fileStorage.pinned_restore_arena_allocator_ =
+            ClientBufferAllocator::create(
+                address, size, "", device_address,
+                fileStorage.pinned_restore_arena_, fileStorage.usage_tracker_,
+                DfsBufferUsageKind::kRead);
     }
 
     tl::expected<void, ErrorCode> FileStorageBatchLoad(
@@ -1132,29 +1151,74 @@ TEST_F(FileStorageTest, DistributedBackendSelectsControlPlaneFromStorageMode) {
     auto config = FileStorageConfig::FromEnvironment();
     config.storage_filepath = data_path;
     config.local_buffer_size = 4 * 1024 * 1024;
+    config.unified_buffer_size = 256 * 1024;
+    config.read_chunk_size = 16 * 1024;
+    config.write_chunk_size = 16 * 1024;
     EXPECT_FALSE(config.enable_dfs);
+    auto probe = PinnedBufferPool::AllocatePinned(config.unified_buffer_size,
+                                                  false);
 
     SetEnv("MOONCAKE_DISTRIBUTED_FS_TYPE", "posix");
-    {
+    if (!probe.pinned_host.addr) {
+        EXPECT_THROW(FileStorage(config, nullptr, "localhost:9003"),
+                     std::runtime_error);
+    } else {
         FileStorage file_storage(config, nullptr, "localhost:9003");
         EXPECT_TRUE(FileStorageUsesDfsControlPlane(file_storage));
+        ASSERT_TRUE(file_storage.UnifiedBufferAllocator());
+        EXPECT_EQ(file_storage.UnifiedBufferCapacity(),
+                  config.unified_buffer_size);
+        EXPECT_TRUE(file_storage.AllocatePinnedStagingBuffer(4096, 4096));
+        EXPECT_TRUE(file_storage.AllocatePinnedPrefetchBuffer(4096, 4096));
+        EXPECT_TRUE(file_storage.UnifiedBufferAllocator()->allocate_aligned(
+            4096, 4096, DfsBufferUsageKind::kWrite));
     }
 
 #ifdef HAVE_OSS_ADAPTER
     SetEnv("MOONCAKE_DISTRIBUTED_FS_TYPE", "oss");
-    FileStorage file_storage(config, nullptr, "localhost:9003");
-    EXPECT_FALSE(FileStorageUsesDfsControlPlane(file_storage));
+    {
+        auto object_config = config;
+        object_config.enable_dfs = true;
+        FileStorage file_storage(object_config, nullptr, "localhost:9003");
+        EXPECT_FALSE(FileStorageUsesDfsControlPlane(file_storage));
+        EXPECT_FALSE(file_storage.UnifiedBufferAllocator());
+        EXPECT_EQ(file_storage.UnifiedBufferCapacity(), 0);
 
-    auto enable_offloading = FileStorageIsEnableOffloading(file_storage);
-    ASSERT_TRUE(enable_offloading);
-    EXPECT_TRUE(*enable_offloading);
+        auto enable_offloading = FileStorageIsEnableOffloading(file_storage);
+        ASSERT_TRUE(enable_offloading);
+        EXPECT_TRUE(*enable_offloading);
+    }
 #endif
 
     SetEnv("MOONCAKE_DFS_FS_ADAPTER", "kvcs-lowlevel");
-    {
+    if (!probe.pinned_host.addr) {
+        EXPECT_THROW(FileStorage(config, nullptr, "localhost:9003"),
+                     std::runtime_error);
+    } else {
         FileStorage file_storage(config, nullptr, "localhost:9003");
         EXPECT_TRUE(FileStorageUsesDfsControlPlane(file_storage));
+        ASSERT_TRUE(file_storage.UnifiedBufferAllocator());
+        EXPECT_EQ(file_storage.UnifiedBufferCapacity(),
+                  config.unified_buffer_size);
+        EXPECT_TRUE(file_storage.AllocatePinnedStagingBuffer(4096, 4096));
     }
+}
+
+TEST_F(FileStorageTest, DistributedBackendHonorsDisabledUnifiedBuffer) {
+    SetEnv("MOONCAKE_OFFLOAD_STORAGE_BACKEND_DESCRIPTOR",
+           "distributed_storage_backend");
+    SetEnv("MOONCAKE_DISTRIBUTED_FS_TYPE", "posix");
+    SetEnv("MOONCAKE_DISTRIBUTED_ROOT_DIR", data_path + "/distributed");
+    SetEnv("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
+
+    auto config = FileStorageConfig::FromEnvironment();
+    config.storage_filepath = data_path;
+    config.local_buffer_size = 4 * 1024 * 1024;
+    ASSERT_FALSE(config.enable_dfs);
+    FileStorage file_storage(config, nullptr, "localhost:9003");
+    EXPECT_TRUE(FileStorageUsesDfsControlPlane(file_storage));
+    EXPECT_FALSE(file_storage.UnifiedBufferAllocator());
+    EXPECT_EQ(file_storage.UnifiedBufferCapacity(), 0);
 }
 
 TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
@@ -1202,6 +1266,79 @@ TEST_F(FileStorageTest, BatchGetUsesPinnedArenaAndFallsBackWhenFull) {
                         sizes[i]),
             batch_data.at(keys[i]));
     }
+}
+
+TEST_F(FileStorageTest, PinnedStagingAllocationIsAlignedWithMappedAlias) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    constexpr size_t kAlignment = 4096;
+    std::vector<char> host(3 * kAlignment);
+    std::vector<char> device_alias(host.size());
+    void* host_base = host.data() + 1;
+    void* device_base = device_alias.data() + 1;
+    SetPinnedRestoreArena(fileStorage, host_base, host.size() - 1, device_base);
+
+    auto allocation = fileStorage.AllocatePinnedStagingBuffer(1024, kAlignment);
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(allocation->ptr()) % kAlignment, 0);
+    const auto offset =
+        static_cast<char*>(allocation->ptr()) - static_cast<char*>(host_base);
+    EXPECT_EQ(allocation->device_ptr(),
+              static_cast<char*>(device_base) + offset);
+}
+
+TEST_F(FileStorageTest, UnifiedBufferChunkMustFitActualAllocation) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.enable_dfs = true;
+    file_storage_config.unified_buffer_size = 4096;
+    file_storage_config.read_chunk_size = 4096;
+    file_storage_config.write_chunk_size = 4096;
+    auto probe = PinnedBufferPool::AllocatePinned(4096, false);
+    if (!probe.pinned_host.addr) {
+        GTEST_SKIP() << "pinned host memory is unavailable on this machine";
+    }
+    EXPECT_THROW(FileStorage(file_storage_config, nullptr, "localhost:9003"),
+                 std::invalid_argument);
+}
+
+TEST_F(FileStorageTest, WriteChunkMustFitAfterReadProtection) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.enable_dfs = true;
+    file_storage_config.unified_buffer_size = 32 * 1024;
+    file_storage_config.read_chunk_size = 8 * 1024;
+    file_storage_config.write_chunk_size = 20 * 1024;
+    auto probe = PinnedBufferPool::AllocatePinned(32 * 1024, false);
+    if (!probe.pinned_host.addr) {
+        GTEST_SKIP() << "pinned host memory is unavailable on this machine";
+    }
+    EXPECT_THROW(FileStorage(file_storage_config, nullptr, "localhost:9003"),
+                 std::invalid_argument);
+}
+
+TEST_F(FileStorageTest, UnifiedPrefetchAllocationSharesRestoreArena) {
+    auto file_storage_config = FileStorageConfig::FromEnvironment();
+    file_storage_config.storage_filepath = data_path;
+    file_storage_config.prefetch_capacity_ratio = 0.5;
+    FileStorage fileStorage(file_storage_config, nullptr, "localhost:9003");
+
+    constexpr size_t kAlignment = 4096;
+    constexpr size_t kArenaSize = 8 * kAlignment;
+    std::vector<char> host(kArenaSize + 1);
+    std::vector<char> device_alias(host.size());
+    SetUnifiedArena(fileStorage, host.data() + 1, kArenaSize,
+                    device_alias.data() + 1);
+
+    ASSERT_TRUE(fileStorage.HasPinnedRestoreArena());
+    auto allocation =
+        fileStorage.AllocatePinnedPrefetchBuffer(1024, kAlignment);
+    ASSERT_TRUE(allocation.has_value());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(allocation->ptr()) % kAlignment, 0);
+    EXPECT_EQ(fileStorage.UnifiedBufferCapacity(), kArenaSize);
+    EXPECT_LT(fileStorage.UnifiedBufferReport().totalFreeSpace, kArenaSize);
 }
 
 TEST_F(FileStorageTest, AllocateBatchAvoidsDirectIoPaddingForPosixReads) {

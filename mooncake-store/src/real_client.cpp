@@ -1,3 +1,9 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Hygon Information Technology Co., Ltd., 2026.
+
+#include "l4/real_client_read_internal.h"
+#include "l4/dfs_h2d_stream_pool.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -12,8 +18,13 @@
 #include <cstdlib>  // for atexit
 #include <cstring>
 #include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <charconv>
+#include <cstring>
 #include <atomic>
 #include <condition_variable>
+#include <numeric>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -25,7 +36,12 @@
 #include <utility>
 #include <vector>
 
+#include <ylt/reflection/user_reflect_macro.hpp>
+#include <ylt/struct_json/json_reader.h>
+#include <ylt/struct_json/json_writer.h>
+
 #include "real_client.h"
+#include "scatter_utils.h"
 #include "embedded_master.h"
 #include "environ.h"
 #include "environment_variables.h"
@@ -52,8 +68,10 @@
 #include "common/result.h"
 #include "rpc_types.h"
 #include "file_storage.h"
+#include "environment_variables.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
+#include "runtime_log_config.h"
 #include "uds_transport.h"
 #include "device/cuda_ipc_buffer.h"
 #include "shm_helper.h"
@@ -87,8 +105,54 @@ DEFINE_int32(http_port, 9300,
              "(only effective when --enable_http_server=true).");
 
 namespace mooncake {
+
+using l4::NextDfsReadTraceId;
+using l4::DirectSourceForReplica;
+using l4::CompatibleSessionCacheRefresh;
+using l4::SameGetSessionSnapshot;
+using l4::AlignUp;
+using l4::DetachPrefetchedSessionBuffer;
+using l4::FilterQueryResult;
+using l4::SelectSessionReplica;
+
+
 namespace {
+UUID DfsSessionEpoch(const std::vector<Replica::Descriptor> &replicas) {
+    for (const auto &replica : replicas) {
+        if (replica.is_dfs_replica())
+            return replica.get_dfs_descriptor().MasterEpoch();
+    }
+    return {};
+}
+
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
+
+struct HttpLoggingUpdateRequest {
+    std::optional<std::string> minloglevel;
+    std::optional<int> vlog_level;
+    std::optional<std::string> ylt_severity;
+    std::optional<bool> dfs_read_trace;
+};
+YLT_REFL(HttpLoggingUpdateRequest, minloglevel, vlog_level, ylt_severity,
+         dfs_read_trace);
+
+struct HttpLoggingResponse {
+    bool success{true};
+    std::string minloglevel;
+    int vlog_level{0};
+    std::string ylt_severity;
+    bool dfs_read_trace{false};
+};
+YLT_REFL(HttpLoggingResponse, success, minloglevel, vlog_level, ylt_severity,
+         dfs_read_trace);
+
+void FillLoggingResponse(HttpLoggingResponse* response) {
+    const auto config = GetRuntimeLogConfig();
+    response->minloglevel = config.minloglevel;
+    response->vlog_level = config.vlog_level;
+    response->ylt_severity = config.ylt_severity;
+    response->dfs_read_trace = config.dfs_read_trace;
+}
 
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
@@ -480,41 +544,19 @@ ErrorCode scatter_transfer_error(const Status &status) {
                                       : ErrorCode::TRANSFER_FAIL;
 }
 
-// Scatter host (CPU) memory to a destination that may be GPU or host.
-// Returns tl::expected<void, ErrorCode> for use in functions returning
-// tl::expected<int64_t, ErrorCode>.
-inline tl::expected<void, ErrorCode> scatter_host_to_maybe_device(
-    void *dst, const void *src, size_t size, const std::string &context) {
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if (!runtime_accelerator.CopyFromHost(dst, src, size)) {
-        LOG(ERROR) << "H2D copy failed: " << context;
-        return tl::unexpected(ErrorCode::TRANSFER_FAIL);
-    }
-    return {};
-}
-
-// Gather memory that may be GPU or host into a host destination.
-inline tl::expected<void, ErrorCode> gather_maybe_device_to_host(
-    void *dst, const void *src, size_t size, const std::string &context) {
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if (!runtime_accelerator.CopyToHost(dst, src, size)) {
-        LOG(ERROR) << "D2H copy failed: " << context;
-        return tl::unexpected(ErrorCode::TRANSFER_FAIL);
-    }
-    return {};
-}
-
 // SelectBestReplica and the replica-scoring helpers live in
 // replica_selection.h (included above) so they can be unit-tested directly.
 using mooncake::SelectBestReplica;
 
-// Preserve the selected medium and lease. Affinity-enabled memory reads retain
-// their candidates until the actual destination of each read is known.
-inline QueryResult FilterQueryResult(const QueryResult &qr,
+// Preserve the selected medium and lease. Affinity-enabled memory reads
+// retain their complete candidates until the destination is known.
+}  // namespace
+
+namespace l4 {
+
+QueryResult FilterQueryResult(const QueryResult &qr,
                                      const Replica::Descriptor &replica,
-                                     bool include_object_checksum = true) {
+                                     bool include_object_checksum) {
     return QueryResult(
         RetainMemoryReadCandidates(qr.replicas, replica,
                                    StoreHcaAffinityEnabled()),
@@ -522,6 +564,10 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
         include_object_checksum ? qr.object_checksum : std::nullopt,
         qr.resolved_tenant_id);
 }
+
+}  // namespace l4
+
+namespace {
 
 // Shared object-byte range overflow check (same semantics as
 // execute_ranged_read / session ranged get-put).
@@ -548,16 +594,20 @@ inline const Replica::Descriptor *SelectCompleteMemoryReplica(
     return first_memory;
 }
 
-inline const Replica::Descriptor *SelectSessionReplica(
+}  // namespace
+
+namespace l4 {
+
+const Replica::Descriptor *SelectSessionReplica(
     const std::vector<Replica::Descriptor> &replicas,
-    const std::unordered_set<std::string> &local_endpoints) {
+    const std::unordered_set<std::string> &local_endpoints, bool allow_dfs) {
     if (const auto *memory =
             SelectCompleteMemoryReplica(replicas, local_endpoints)) {
         return memory;
     }
 
     for (const auto &replica : replicas) {
-        if (replica.status == ReplicaStatus::COMPLETE &&
+        if (allow_dfs && replica.status == ReplicaStatus::COMPLETE &&
             replica.is_dfs_replica()) {
             return &replica;
         }
@@ -571,30 +621,34 @@ inline const Replica::Descriptor *SelectSessionReplica(
     return nullptr;
 }
 
-std::shared_ptr<BufferHandle> AcquireSessionStaging(
-    const std::shared_ptr<FileStorage> &file_storage,
-    const std::shared_ptr<ClientBufferAllocator> &fallback_allocator,
-    size_t size, bool prefer_pinned) {
-    if (size == 0) return nullptr;
 
-    try {
-        std::optional<BufferHandle> allocation;
-        if (prefer_pinned && file_storage) {
-            allocation = file_storage->AllocatePinnedStagingBuffer(size);
-            if (!allocation) {
-                VLOG(1) << "Pinned session staging arena unavailable or "
-                           "exhausted; using default client buffer arena";
-            }
-        }
-        if (!allocation && fallback_allocator) {
-            allocation = fallback_allocator->allocate(size);
-        }
-        if (!allocation) return nullptr;
-        return std::make_shared<BufferHandle>(std::move(*allocation));
-    } catch (const std::bad_alloc &) {
-        return nullptr;
+}  // namespace l4
+
+namespace {
+
+tl::expected<QueryResult, ErrorCode> ApplyDfsReadVisibility(
+    const tl::expected<QueryResult, ErrorCode> &query_result,
+    bool allow_dfs) {
+    if (!query_result) {
+        return tl::make_unexpected(query_result.error());
     }
+    if (allow_dfs) return query_result.value();
+
+    std::vector<Replica::Descriptor> memory_replicas;
+    for (const auto &replica : query_result->replicas) {
+        if (replica.status == ReplicaStatus::COMPLETE &&
+            !replica.is_dfs_replica()) {
+            memory_replicas.push_back(replica);
+        }
+    }
+    if (memory_replicas.empty()) {
+        return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    }
+    return QueryResult(std::move(memory_replicas), query_result->lease_timeout,
+                       query_result->object_checksum,
+                       query_result->resolved_tenant_id);
 }
+
 
 inline bool HasMemoryReplica(const std::vector<Replica::Descriptor> &replicas) {
     for (const auto &r : replicas) {
@@ -603,6 +657,27 @@ inline bool HasMemoryReplica(const std::vector<Replica::Descriptor> &replicas) {
         }
     }
     return false;
+}
+
+size_t DfsH2dStreamCount() {
+    constexpr size_t kDefaultStreams = 4;
+    const char *value = std::getenv("MC_STORE_DFS_H2D_STREAMS");
+    if (!value || value[0] == '\0') return kDefaultStreams;
+
+    errno = 0;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    const bool digits_only =
+        std::all_of(value, value + std::strlen(value), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+        });
+    if (!digits_only || errno != 0 || end == value || *end != '\0' ||
+        (parsed != 1 && parsed != 2 && parsed != 4)) {
+        LOG(WARNING) << "Invalid MC_STORE_DFS_H2D_STREAMS='" << value
+                     << "', using " << kDefaultStreams;
+        return kDefaultStreams;
+    }
+    return static_cast<size_t>(parsed);
 }
 
 }  // namespace
@@ -795,7 +870,14 @@ RealClient::map_dummy_nested_addrs_to_real_ptrs(
     return real_all_buffers;
 }
 
-// ResourceTracker implementation using singleton pattern
+namespace {
+std::atomic<bool> resource_tracker_signals_disabled{false};
+}  // namespace
+
+void ResourceTracker::DisableSignalHandling() {
+    resource_tracker_signals_disabled.store(true, std::memory_order_relaxed);
+}
+
 // Use a deliberately leaked heap object to avoid static destruction
 // order issues with atexit/signal handlers during process teardown.
 ResourceTracker &ResourceTracker::getInstance() {
@@ -809,7 +891,8 @@ ResourceTracker::ResourceTracker() {
     // startSignalThread) would prevent Python from raising KeyboardInterrupt,
     // causing the process to hang on Ctrl-C.  Detect Python at runtime via
     // dlsym so we don't need to include <Python.h> or change any public API.
-    if (!dlsym(RTLD_DEFAULT, "Py_IsInitialized")) {
+    if (!resource_tracker_signals_disabled.load(std::memory_order_relaxed) &&
+        !dlsym(RTLD_DEFAULT, "Py_IsInitialized")) {
         // Standalone C/C++ process – install our own signal handling.
         startSignalThread();
     }
@@ -934,6 +1017,11 @@ RealClient::RealClient() : prefetcher_(std::make_unique<SsdPrefetcher>()) {
     // Initialize logging severity (leave as before)
     mooncake::init_ylt_log_level();
     use_hugepage_ = HugepageConfig::IsEnabledFromEnvironment();
+    const size_t h2d_streams_per_device = DfsH2dStreamCount();
+    dfs_h2d_stream_pool_ =
+        std::make_unique<DfsH2dStreamPool>(h2d_streams_per_device);
+    LOG(INFO) << "DFS staging config: h2d_streams_per_device="
+              << h2d_streams_per_device;
 }
 
 RealClient::~RealClient() {
@@ -1016,14 +1104,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_ssd_offload, bool start_offload_rpc_server,
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
-    bool enable_embedded_master) {
+    bool enable_dfs_prefetch, bool enable_embedded_master) {
     return setup_internal(EgmStorePoolConfig{}, local_hostname, metadata_server,
                           global_segment_size, local_buffer_size, protocol,
                           rdma_devices, master_server_addr, transfer_engine,
                           ipc_socket_path, local_rpc_port, enable_ssd_offload,
                           start_offload_rpc_server, ssd_offload_path, tenant_id,
                           enable_client_http_server, client_http_port,
-                          enable_embedded_master);
+                          enable_dfs_prefetch, enable_embedded_master);
 }
 
 tl::expected<void, ErrorCode> RealClient::setup_internal(
@@ -1036,7 +1124,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     bool enable_ssd_offload, bool start_offload_rpc_server,
     const std::string &ssd_offload_path, const std::string &tenant_id,
     bool enable_client_http_server, int client_http_port,
-    bool enable_embedded_master) {
+    bool enable_dfs_prefetch, bool enable_embedded_master) {
     // Re-entry guard (mirrors initAll_internal): a second setup would
     // overwrite client_ and skip the first instance's ordered cleanup.
     if (client_) {
@@ -1069,6 +1157,14 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
                           "quarantined shared mappings that must stay pinned; "
                           "create a new client instead";
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+        }
+    }
+    prefetch_arena_available_.store(false, std::memory_order_release);
+    {
+        std::unique_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+        dfs_read_shutting_down_ = false;
+        if (!dfs_h2d_stream_pool_) {
+            dfs_h2d_stream_pool_ = std::make_unique<DfsH2dStreamPool>(DfsH2dStreamCount());
         }
     }
     // Reset the teardown latch so this instance can be torn down again.
@@ -1614,15 +1710,38 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         if (!ssd_offload_path.empty()) {
             file_storage_config.storage_filepath = ssd_offload_path;
         }
-        file_storage_ = std::make_shared<FileStorage>(
-            file_storage_config, client_, this->local_rpc_addr,
-            client_->GetSsdMetricPtr());
+        // setup_internal reports failures through tl::expected; do not let a
+        // constructor throw escape into the caller (pybind would abort).
+        try {
+            file_storage_ = std::make_shared<FileStorage>(
+                file_storage_config, client_, this->local_rpc_addr,
+                client_->GetSsdMetricPtr());
+        } catch (const std::invalid_argument& e) {
+            LOG(ERROR) << "Invalid FileStorage configuration: " << e.what();
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "Failed to construct FileStorage: " << e.what();
+            return tl::unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
+        }
+        client_->SetUnifiedDfsBuffer(file_storage_->UnifiedBufferAllocator(),
+                                     file_storage_->UnifiedBufferCapacity());
+        client_->SetDfsWriteChunkSize(
+            static_cast<size_t>(file_storage_config.write_chunk_size));
+        client_->SetDfsWriteAlignment(
+            GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096));
+        SetDfsReadChunkSize(
+            static_cast<size_t>(file_storage_config.read_chunk_size));
         auto init_result = file_storage_->Init();
         if (!init_result) {
             LOG(ERROR) << "file storage init failed with error: "
                        << init_result.error();
             return init_result;
         }
+        prefetch_arena_available_.store(
+            enable_dfs_prefetch && file_storage_->HasPinnedRestoreArena() &&
+                file_storage_config.prefetch_capacity_ratio > 0.0 &&
+                file_storage_->UnifiedPrefetchLimitBytes() > 0,
+            std::memory_order_release);
     }
     if (enable_ssd_offload) {
         // The dangling-replica heal in Client::Put needs an existence check
@@ -1668,7 +1787,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const int selected_http_port =
         enable_client_http_server ? client_http_port : FLAGS_http_port;
     if (should_start_http_server) {
-        if (selected_http_port <= 0 || selected_http_port > 65535) {
+        // Port zero asks the listening socket to allocate an available port.
+        // Independent SGLang instances can then enable HTTP metrics without
+        // sharing a rank-derived fixed port.
+        if (selected_http_port < 0 || selected_http_port > 65535) {
             LOG(ERROR) << "Invalid client HTTP server port: "
                        << selected_http_port;
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
@@ -1691,12 +1813,14 @@ int RealClient::setup_real(
     const std::shared_ptr<TransferEngine> &transfer_engine,
     const std::string &ipc_socket_path, bool enable_ssd_offload,
     const std::string &ssd_offload_path, const std::string &tenant_id,
-    bool enable_client_http_server, int client_http_port) {
+    bool enable_client_http_server, int client_http_port,
+    bool enable_dfs_prefetch, bool enable_embedded_master) {
     return to_py_ret(setup_internal(
         local_hostname, metadata_server, global_segment_size, local_buffer_size,
         protocol, rdma_devices, master_server_addr, transfer_engine,
         ipc_socket_path, 50052, enable_ssd_offload, true, ssd_offload_path,
-        tenant_id, enable_client_http_server, client_http_port));
+        tenant_id, enable_client_http_server, client_http_port,
+        enable_dfs_prefetch, enable_embedded_master));
 }
 
 namespace {
@@ -1845,6 +1969,8 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         get_config_bool(config, "enable_ssd_offload", false);
     bool enable_client_http_server =
         get_config_bool(config, CONFIG_KEY_ENABLE_CLIENT_HTTP_SERVER, false);
+    bool enable_dfs_prefetch =
+        get_config_bool(config, "enable_dfs_prefetch", true);
     auto client_http_port_opt = get_config_int(
         config, CONFIG_KEY_CLIENT_HTTP_PORT, DEFAULT_CLIENT_HTTP_PORT);
     if (!client_http_port_opt.has_value()) {
@@ -1880,7 +2006,7 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
             local_buffer_size, protocol, rdma_devices, master_server_addr,
             nullptr, ipc_socket_path, 50052, enable_ssd_offload, true,
             ssd_offload_path, tenant_id, enable_client_http_server,
-            client_http_port, enable_embedded_master);
+            client_http_port, enable_dfs_prefetch, enable_embedded_master);
         if (!result && egm_config->enabled) {
             (void)tearDownAll_internal();
         }
@@ -1949,7 +2075,17 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_ipc_server();
     stop_dummy_client_monitor();
     stop_http_server();
+    // New callers observe closed_ and return after entering this shared
+    // lifecycle region. Taking it exclusively drains existing DFS callers
+    // before streams and their pinned sources are released.
+    std::unique_lock<std::shared_mutex> dfs_read_lock(
+        dfs_read_lifecycle_mutex_);
+    dfs_read_shutting_down_ = true;
 
+    dfs_h2d_stream_pool_.reset();
+
+    std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
+    DetachDfsPrefetchBuffers(detached_prefetch_buffers);
     ErrorCode cleanup_error = ErrorCode::OK;
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
@@ -2613,6 +2749,16 @@ int RealClient::health_check() {
     return HC_HEALTHY;
 }
 
+std::optional<std::string> RealClient::get_client_metrics() {
+    // Teardown takes this lock exclusively before resetting client_.
+    std::shared_lock<std::shared_mutex> lock(dfs_read_lifecycle_mutex_);
+    if (closed_.load(std::memory_order_acquire) || !client_)
+        return std::nullopt;
+    auto result = client_->SerializeMetrics();
+    if (!result) return std::nullopt;
+    return std::move(*result);
+}
+
 int RealClient::start_http_server(int port) {
     using namespace coro_http;
 
@@ -2686,6 +2832,16 @@ int RealClient::start_http_server(int port) {
         });
 
     http_server_->set_http_handler<GET>(
+        "/api/v1/logging",
+        [this](coro_http_request &req, coro_http_response &resp) {
+            handle_get_logging(req, resp);
+        });
+    http_server_->set_http_handler<PUT>(
+        "/api/v1/logging",
+        [this](coro_http_request &req, coro_http_response &resp) {
+            handle_update_logging(req, resp);
+        });
+    http_server_->set_http_handler<GET>(
         "/version", [](coro_http_request &req, coro_http_response &resp) {
             std::string body = "{\"version\":\"" + GetMooncakeStoreVersion() +
                                "\",\"display_version\":\"" +
@@ -2700,8 +2856,51 @@ int RealClient::start_http_server(int port) {
         http_server_.reset();
         return -1;
     }
-    LOG(INFO) << "Client HTTP server started on port " << port;
+    LOG(INFO) << "Client HTTP server started on port " << http_server_->port();
     return 0;
+}
+
+void RealClient::handle_get_logging(
+    coro_http::coro_http_request&, coro_http::coro_http_response& resp) {
+    HttpLoggingResponse response;
+    FillLoggingResponse(&response);
+    std::string body;
+    struct_json::to_json(response, body);
+    resp.add_header("Content-Type", "application/json; charset=utf-8");
+    resp.set_status_and_content(coro_http::status_type::ok, std::move(body));
+}
+
+void RealClient::handle_update_logging(
+    coro_http::coro_http_request& req, coro_http::coro_http_response& resp) {
+    HttpLoggingUpdateRequest request;
+    try {
+        struct_json::from_json(request, req.get_body());
+    } catch (const std::exception& e) {
+        resp.set_status_and_content(
+            coro_http::status_type::bad_request,
+            std::string("Invalid JSON body: ") + e.what());
+        return;
+    }
+
+    RuntimeLogConfigUpdate update{
+        .minloglevel = request.minloglevel,
+        .vlog_level = request.vlog_level,
+        .ylt_severity = request.ylt_severity,
+        .dfs_read_trace = request.dfs_read_trace,
+    };
+    std::string error;
+    if (!UpdateRuntimeLogConfig(update, &error)) {
+        resp.set_status_and_content(coro_http::status_type::bad_request,
+                                    std::move(error));
+        return;
+    }
+
+    HttpLoggingResponse response;
+    FillLoggingResponse(&response);
+    std::string body;
+    struct_json::to_json(response, body);
+    resp.add_header("Content-Type", "application/json; charset=utf-8");
+    resp.set_status_and_content(coro_http::status_type::ok, std::move(body));
 }
 
 void RealClient::stop_http_server() {
@@ -3076,7 +3275,12 @@ tl::expected<bool, ErrorCode> RealClient::isExist_internal(
         LOG(ERROR) << "Client is not initialized";
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return client_->IsExist(key);
+    if (client_->DfsReadAllowed()) return client_->IsExist(key);
+    auto results = batchIsExist_internal({key});
+    if (results.size() != 1) {
+        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
+    }
+    return std::move(results.front());
 }
 
 int RealClient::isExist(const std::string &key) {
@@ -4402,7 +4606,7 @@ RealClient::batch_get_buffer_internal(
         size_t original_index;
         std::string key;
         QueryResult query_result;
-        std::unique_ptr<BufferHandle> buffer_handle;
+        std::shared_ptr<BufferHandle> buffer_handle;
         std::vector<Slice> slices;
         uint64_t total_size;
     };
@@ -4410,7 +4614,7 @@ RealClient::batch_get_buffer_internal(
         size_t original_index;
         std::string key;
         QueryResult query_result;
-        std::unique_ptr<BufferHandle> buffer_handle;
+        std::shared_ptr<BufferHandle> buffer_handle;
         uint64_t total_size;
     };
     std::vector<KeyOp> valid_ops;
@@ -4459,7 +4663,7 @@ RealClient::batch_get_buffer_internal(
         }
 
         auto buffer_handle =
-            std::make_unique<BufferHandle>(std::move(*alloc_result));
+            std::make_shared<BufferHandle>(std::move(*alloc_result));
         std::vector<Slice> slices;
         allocateSlices(slices, replica, buffer_handle->ptr());
 
@@ -4506,9 +4710,12 @@ RealClient::batch_get_buffer_internal(
     if (!valid_ops.empty()) {
         std::vector<std::string> batch_keys;
         std::vector<QueryResult> batch_query_results;
-        std::unordered_map<std::string, std::vector<Slice>> batch_slices;
+        std::vector<std::vector<Slice>> batch_slices;
+        std::vector<std::shared_ptr<void>> batch_buffer_owners;
         batch_keys.reserve(valid_ops.size());
         batch_query_results.reserve(valid_ops.size());
+        batch_slices.reserve(valid_ops.size());
+        batch_buffer_owners.reserve(valid_ops.size());
 
         // The slice map is keyed by string, so duplicate keys would collapse
         // onto one destination. Transfer each unique key once (first
@@ -4518,11 +4725,12 @@ RealClient::batch_get_buffer_internal(
             auto &op = valid_ops[op_idx];
             batch_keys.push_back(op.key);
             batch_query_results.push_back(op.query_result);
-            batch_slices[op.key] = op.slices;
+            batch_slices.push_back(op.slices);
+            batch_buffer_owners.push_back(op.buffer_handle);
         }
-
-        auto batch_get_results =
-            client_->BatchGet(batch_keys, batch_query_results, batch_slices);
+        auto batch_get_results = client_->BatchGet(
+            batch_keys, batch_query_results, batch_slices, false,
+            &batch_buffer_owners);
 
         std::vector<tl::expected<int64_t, ErrorCode>> op_status(
             valid_ops.size(), tl::make_unexpected(ErrorCode::INTERNAL_ERROR));
@@ -4563,9 +4771,7 @@ RealClient::batch_get_buffer_internal(
         for (size_t i = 0; i < valid_ops.size(); ++i) {
             if (op_status[i]) {
                 auto &op = valid_ops[i];
-                final_results[op.original_index] =
-                    std::make_shared<BufferHandle>(
-                        std::move(*op.buffer_handle));
+                final_results[op.original_index] = op.buffer_handle;
             }
         }
     }
@@ -4727,8 +4933,7 @@ RealClient::batch_get_buffer_internal(
             if (op_status[idx]) {
                 auto &op = disk_ops[idx];
                 final_results[op.original_index] =
-                    std::make_shared<BufferHandle>(
-                        std::move(*op.buffer_handle));
+                    op.buffer_handle;
             }
         }
     }
@@ -5626,7 +5831,16 @@ std::vector<tl::expected<QueryResult, ErrorCode>> RealClient::batch_query(
         return std::vector<tl::expected<QueryResult, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    return client_->BatchQuery(keys);
+    const bool allow_dfs = client_->DfsReadAllowed();
+    auto query_results = client_->BatchQuery(keys);
+    if (allow_dfs) return query_results;
+
+    std::vector<tl::expected<QueryResult, ErrorCode>> filtered;
+    filtered.reserve(query_results.size());
+    for (const auto &query_result : query_results) {
+        filtered.push_back(ApplyDfsReadVisibility(query_result, false));
+    }
+    return filtered;
 }
 
 tl::expected<RealClient::RangedReadMetadata, ErrorCode>
@@ -6881,10 +7095,12 @@ RealClient::batch_get_into_internal(
     // Prepare batch transfer data structures
     std::vector<std::string> batch_keys;
     std::vector<QueryResult> batch_query_results;
-    std::unordered_map<std::string, std::vector<Slice>> batch_slices;
+    // Operation-aligned: duplicate keys may target different user buffers.
+    std::vector<std::vector<Slice>> batch_slices;
 
     batch_keys.reserve(valid_operations.size());
     batch_query_results.reserve(valid_operations.size());
+    batch_slices.reserve(valid_operations.size());
 
     // The slice map is keyed by string, so duplicate keys would collapse onto
     // one destination. Transfer each unique key once (first occurrence as
@@ -6894,7 +7110,7 @@ RealClient::batch_get_into_internal(
         const auto &op = valid_operations[op_idx];
         batch_keys.push_back(op.key);
         batch_query_results.push_back(op.query_result);
-        batch_slices[op.key] = op.slices;
+        batch_slices.push_back(op.slices);
     }
     if (!valid_operations.empty()) {
         // Execute batch transfer
@@ -6936,9 +7152,11 @@ RealClient::batch_get_into_internal(
     if (!disk_operations.empty()) {
         std::vector<std::string> disk_batch_keys;
         std::vector<QueryResult> disk_batch_qrs;
-        std::unordered_map<std::string, std::vector<Slice>> disk_batch_slices;
+        // Keep slices and owners aligned by operation; a key is not an
+        // operation identifier and may legitimately occur more than once.
+        std::vector<std::vector<Slice>> disk_batch_slices;
         std::vector<size_t> disk_batch_indices;
-        std::unordered_map<std::string, std::unique_ptr<BufferHandle>>
+        std::unordered_map<std::string, std::shared_ptr<BufferHandle>>
             disk_temp_handles;
         // Duplicate keys share the first occurrence's temp buffer; the
         // verified bytes are scattered into every duplicate destination
@@ -6961,25 +7179,30 @@ RealClient::batch_get_into_internal(
                 continue;
             }
             auto handle =
-                std::make_unique<BufferHandle>(std::move(*alloc_result));
+                std::make_shared<BufferHandle>(std::move(*alloc_result));
             std::vector<Slice> disk_slices;
             allocateSlices(disk_slices, replica, handle->ptr());
             disk_batch_keys.push_back(op.key);
             disk_batch_qrs.push_back(
                 FilterQueryResult(op.query_result, replica));
-            disk_batch_slices[op.key] = std::move(disk_slices);
+            disk_batch_slices.push_back(std::move(disk_slices));
             disk_batch_indices.push_back(di);
             disk_temp_handles.emplace(op.key, std::move(handle));
         }
 
         if (!disk_batch_keys.empty()) {
+            std::vector<std::shared_ptr<void>> disk_buffer_owners;
+            disk_buffer_owners.reserve(disk_temp_handles.size());
+            for (const auto &key : disk_batch_keys) {
+                disk_buffer_owners.push_back(disk_temp_handles.at(key));
+            }
             auto disk_results = client_->BatchGet(
-                disk_batch_keys, disk_batch_qrs, disk_batch_slices);
+                disk_batch_keys, disk_batch_qrs, disk_batch_slices, false,
+                &disk_buffer_owners);
 
             for (size_t di = 0; di < disk_batch_indices.size(); ++di) {
                 const auto &key = disk_batch_keys[di];
                 auto &op = disk_operations[disk_batch_indices[di]];
-                auto handle_it = disk_temp_handles.find(key);
                 const char *replica_type =
                     op.replica.is_dfs_replica() ? "DFS" : "DISK";
                 if (!disk_results[di]) {
@@ -6992,7 +7215,7 @@ RealClient::batch_get_into_internal(
                 }
                 if (auto r = scatter_host_to_maybe_device(
                         op.dst_buffer,
-                        static_cast<char *>(handle_it->second->ptr()),
+                        static_cast<char *>(disk_temp_handles.at(key)->ptr()),
                         op.total_size,
                         std::string(replica_type) + " read, key: " + key);
                     !r) {
@@ -7093,7 +7316,10 @@ RealClient::batch_get_into_internal(
 
 std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
     const std::vector<std::string> &keys) {
-    if (!client_) {
+    std::shared_lock<std::shared_mutex> dfs_read_lock(
+        dfs_read_lifecycle_mutex_);
+    if (closed_.load(std::memory_order_acquire) ||
+        dfs_read_shutting_down_ || !client_) {
         LOG(ERROR) << "Client is not initialized";
         return std::vector<tl::expected<bool, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
@@ -7104,8 +7330,11 @@ std::vector<tl::expected<bool, ErrorCode>> RealClient::batchIsExist_internal(
         return std::vector<tl::expected<bool, ErrorCode>>();
     }
 
-    // Call client BatchIsExist and return the vector<expected> directly
-    return client_->BatchIsExist(keys);
+    if (client_->DfsReadAllowed()) {
+        return client_->BatchIsExist(keys);
+    }
+
+    return client_->BatchIsExistByReplicaType(keys, ReplicaType::MEMORY);
 }
 
 tl::expected<bool, ErrorCode> RealClient::probeKey_internal(
@@ -7210,55 +7439,107 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
 
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
-    std::vector<int> results(
-        keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
+    return batch_get_session_start_with_sources(keys).codes;
+}
+
+GetSessionStartResult
+RealClient::batch_get_session_start_with_sources(
+    const std::vector<std::string> &keys) {
+    GetSessionStartResult result{
+        std::vector<int>(
+            keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS))),
+        std::vector<std::string>(keys.size(), "unknown"), false};
     if (!client_) {
         LOG(ERROR) << "Client is not initialized";
-        return results;
+        return result;
     }
-    if (keys.empty()) {
-        return {};
-    }
+    if (keys.empty()) return result;
 
     const auto query_results = client_->BatchQuery(keys);
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Session query result size mismatch: expected="
                    << keys.size() << ", got=" << query_results.size();
-        return std::vector<int>(keys.size(),
-                                static_cast<int>(toInt(ErrorCode::RPC_FAIL)));
+        result.codes.assign(keys.size(),
+                            static_cast<int>(toInt(ErrorCode::RPC_FAIL)));
+        return result;
     }
     auto local_endpoints = client_->GetLocalEndpoints();
+    const bool record_access = client_->MetricsEnabled();
+    result.all_memory = true;
 
+    const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
+    std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
+    if (prefetch_cache_enabled) {
+        detached_prefetch_buffers.reserve(keys.size());
+    }
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (size_t i = 0; i < keys.size(); ++i) {
+        if (record_access) {
+            get_session_access_records_.erase(keys[i]);
+        }
+        // A get session owns its prefetch buffer. Starting a new lease must
+        // not inherit pinned bytes from an older lookup of the same key.
+        if (prefetch_cache_enabled) {
+            DetachPrefetchedSessionBuffer(get_session_prefetch_cache_, keys[i],
+                                          detached_prefetch_buffers);
+        }
         if (!query_results[i]) {
-            results[i] = static_cast<int>(toInt(query_results[i].error()));
+            result.all_memory = false;
+            result.codes[i] =
+                static_cast<int>(toInt(query_results[i].error()));
             get_sessions_.erase(keys[i]);
             continue;
         }
 
         const auto &query_result = query_results[i].value();
         if (query_result.IsLeaseExpired()) {
-            results[i] = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
+            result.all_memory = false;
+            result.codes[i] =
+                static_cast<int>(toInt(ErrorCode::SESSION_START_LEASE_EXPIRED));
             get_sessions_.erase(keys[i]);
             continue;
         }
 
-        const auto *replica =
-            SelectSessionReplica(query_result.replicas, local_endpoints);
+        const auto *replica = SelectSessionReplica(
+            query_result.replicas, local_endpoints,
+            client_->DfsReadAllowed());
         if (!replica) {
-            LOG(ERROR) << "No supported complete replica for key: " << keys[i];
-            results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
+            result.all_memory = false;
+            LOG(ERROR) << "No supported complete session replica for key: "
+                       << keys[i];
+            result.codes[i] =
+                static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
             get_sessions_.erase(keys[i]);
             continue;
         }
+        result.all_memory &= replica->is_memory_replica();
 
         get_sessions_.erase(keys[i]);
         get_sessions_.emplace(keys[i],
                               FilterQueryResult(query_result, *replica));
-        results[i] = 0;
+        result.sources[i] = DirectSourceForReplica(*replica);
+        result.codes[i] = 0;
     }
-    return results;
+    return result;
+}
+
+bool RealClient::all_get_sessions_memory(
+    const std::vector<std::string> &keys) const {
+    if (keys.empty()) return false;
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    for (const auto &key : keys) {
+        const auto it = get_sessions_.find(key);
+        if (it == get_sessions_.end() || it->second.IsLeaseExpired(now) ||
+            it->second.replicas.empty() ||
+            !std::all_of(it->second.replicas.begin(), it->second.replicas.end(),
+                         [](const auto &replica) {
+                             return replica.status == ReplicaStatus::COMPLETE &&
+                                    replica.is_memory_replica();
+                         }))
+            return false;
+    }
+    return true;
 }
 
 namespace {
@@ -7307,111 +7588,139 @@ bool RealClient::validate_session_range_batch_arguments(
     return false;
 }
 
-std::vector<RealClient::SessionRangeReadRequest>
+std::vector<SessionRangeReadRequest>
 RealClient::prepare_session_range_read_requests(
     const std::vector<std::string> &keys,
     const std::vector<std::vector<void *>> &all_buffers,
     const std::vector<std::vector<size_t>> &all_sizes,
     const std::vector<std::vector<size_t>> &all_src_offsets,
-    std::vector<int> &results) {
+    std::vector<int> &results, SessionRangeReadContext &context) {
     std::vector<SessionRangeReadRequest> requests;
     requests.reserve(keys.size());
+    if (context.record_access) {
+        context.access_sources.resize(keys.size());
+    }
 
+    const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
+    std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
+    if (prefetch_cache_enabled) {
+        detached_prefetch_buffers.reserve(keys.size());
+    }
     std::lock_guard<std::mutex> lock(session_mutex_);
-    auto validation_time = std::chrono::steady_clock::now();
-    for (size_t request_index = 0; request_index < keys.size();
-         ++request_index) {
-        const auto &buffers = all_buffers[request_index];
-        const auto &sizes = all_sizes[request_index];
-        const auto &offsets = all_src_offsets[request_index];
+    CollectOrphanedDfsPrefetchBuffers(
+        prefetch_cache_enabled, context, detached_prefetch_buffers);
+    context.cache_gc_done = std::chrono::steady_clock::now();
+
+    auto now = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto &buffers = all_buffers[i];
+        const auto &sizes = all_sizes[i];
+        const auto &offsets = all_src_offsets[i];
         if (buffers.size() != sizes.size() ||
             buffers.size() != offsets.size()) {
             continue;
         }
 
-        auto session = get_sessions_.find(keys[request_index]);
-        if (session == get_sessions_.end()) continue;
-        if (session->second.IsLeaseExpired(validation_time)) {
-            get_sessions_.erase(session);
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
+        auto session_it = get_sessions_.find(keys[i]);
+        if (session_it == get_sessions_.end()) {
             continue;
         }
-        if (session->second.replicas.empty() ||
-            (!StoreHcaAffinityEnabled() &&
-             session->second.replicas.size() != 1)) {
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
+        if (session_it->second.replicas.empty() ||
+            (!StoreHcaAffinityEnabled() && session_it->second.replicas.size() != 1)) {
+            results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
             continue;
         }
 
-        const auto &replica = session->second.replicas.front();
-        const uint64_t replica_size = calculate_total_size(replica);
-        if (replica_size > std::numeric_limits<size_t>::max()) {
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::BUFFER_OVERFLOW));
+        const auto &replica = session_it->second.replicas.front();
+        if (context.record_access) {
+            context.access_sources[i] = DirectSourceForReplica(replica);
+        }
+        if (session_it->second.IsLeaseExpired(now)) {
+            if (context.record_access) {
+                const std::string source = DirectSourceForReplica(replica);
+                if (source != "unknown") {
+                    auto [record_it, inserted] =
+                        get_session_access_records_.try_emplace(
+                            keys[i],
+                            GetSessionAccessRecord{source, false, 0, {}});
+                    record_it->second.success = false;
+                }
+            }
+            get_sessions_.erase(session_it);
+            if (prefetch_cache_enabled) {
+                DetachPrefetchedSessionBuffer(
+                    get_session_prefetch_cache_, keys[i],
+                    detached_prefetch_buffers);
+            }
+            results[i] =
+                static_cast<int>(toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED));
             continue;
         }
 
-        const size_t replica_limit = static_cast<size_t>(replica_size);
+        const uint64_t replica_limit = calculate_total_size(replica);
+        if (replica_limit > std::numeric_limits<size_t>::max()) {
+            results[i] = static_cast<int>(toInt(ErrorCode::BUFFER_OVERFLOW));
+            continue;
+        }
         size_t transferred_bytes = 0;
-        bool valid_request = true;
-        for (size_t range_index = 0; range_index < buffers.size();
-             ++range_index) {
-            if ((buffers[range_index] == nullptr && sizes[range_index] != 0) ||
-                is_object_range_overflow(offsets[range_index],
-                                         sizes[range_index], replica_limit) ||
-                sizes[range_index] >
-                    std::numeric_limits<size_t>::max() - transferred_bytes) {
-                valid_request = false;
+        bool invalid_range = false;
+        for (size_t j = 0; j < buffers.size(); ++j) {
+            if ((buffers[j] == nullptr && sizes[j] != 0) ||
+                is_object_range_overflow(offsets[j], sizes[j], replica_limit) ||
+                sizes[j] > std::numeric_limits<size_t>::max() - transferred_bytes) {
+                invalid_range = true;
                 break;
             }
-            transferred_bytes += sizes[range_index];
-            if (transferred_bytes >
-                static_cast<size_t>(std::numeric_limits<int>::max())) {
-                valid_request = false;
+            transferred_bytes += sizes[j];
+            if (transferred_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                invalid_range = true;
                 break;
             }
         }
-        if (!valid_request) {
-            results[request_index] =
-                static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
+        if (invalid_range) {
+            results[i] = static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
             continue;
         }
-        if (buffers.empty() || transferred_bytes == 0) {
-            results[request_index] = 0;
+        if (transferred_bytes == 0) {
+            results[i] = 0;
             continue;
         }
 
+        results[i] = 0;
         requests.push_back(SessionRangeReadRequest{
-            keys[request_index], request_index, replica, session->second,
+            keys[i], i, replica, session_it->second,
             std::vector<void *>(buffers.begin(), buffers.end()),
             std::vector<size_t>(sizes.begin(), sizes.end()),
             std::vector<size_t>(offsets.begin(), offsets.end()),
-            transferred_bytes, session->second.lease_timeout});
+            session_it->second.lease_timeout});
+    }
+    for (auto &request : requests) {
+        request.transferred_bytes = std::accumulate(request.sizes.begin(), request.sizes.end(), size_t{0});
     }
     return requests;
 }
 
-RealClient::SessionRangeReadPlan
-RealClient::classify_session_range_read_requests(
-    std::vector<SessionRangeReadRequest> requests, std::vector<int> &results) {
-    SessionRangeReadPlan read_plan;
+SessionRangeReadPlan RealClient::classify_session_range_read_requests(
+    std::vector<SessionRangeReadRequest> requests,
+    std::vector<int> &results) const {
+    SessionRangeReadPlan plan;
+    plan.memory_requests.reserve(requests.size());
+    plan.dfs_requests.reserve(requests.size());
     for (auto &request : requests) {
-        if (request.selected_replica.is_memory_replica()) {
-            read_plan.memory_requests.push_back(std::move(request));
-        } else if (request.selected_replica.is_dfs_replica()) {
-            read_plan.dfs_requests.push_back(std::move(request));
-        } else if (request.selected_replica.is_local_disk_replica()) {
-            read_plan.local_disk_requests.push_back(std::move(request));
-        } else if (request.selected_replica.is_disk_replica()) {
-            read_plan.disk_requests.push_back(std::move(request));
+        if (request.replica.is_memory_replica()) {
+            plan.memory_requests.push_back(std::move(request));
+        } else if (request.replica.is_dfs_replica()) {
+            plan.dfs_requests.push_back(std::move(request));
+        } else if (request.replica.is_local_disk_replica()) {
+            plan.local_disk_requests.push_back(std::move(request));
+        } else if (request.replica.is_disk_replica()) {
+            plan.disk_requests.push_back(std::move(request));
         } else {
-            results[request.result_index] =
+            results[request.original_idx] =
                 static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
         }
     }
-    return read_plan;
+    return plan;
 }
 
 void RealClient::execute_session_memory_range_reads(
@@ -7422,7 +7731,7 @@ void RealClient::execute_session_memory_range_reads(
     const bool select_by_destination =
         StoreHcaAffinityEnabled() && client_->GetProtocol() == "rdma" &&
         std::any_of(requests.begin(), requests.end(), [](const auto &request) {
-            return request.cached_query_result.replicas.size() > 1;
+            return request.query_result.replicas.size() > 1;
         });
     std::vector<Replica::Descriptor> replicas;
     std::vector<std::vector<Slice>> destination_slices;
@@ -7435,19 +7744,19 @@ void RealClient::execute_session_memory_range_reads(
     for (const auto &request : requests) {
         std::vector<Slice> request_slices;
         std::vector<uint64_t> request_offsets;
-        request_slices.reserve(request.destination_buffers.size());
-        request_offsets.reserve(request.source_offsets.size());
+        request_slices.reserve(request.buffers.size());
+        request_offsets.reserve(request.src_offsets.size());
         for (size_t range_index = 0;
-             range_index < request.destination_buffers.size(); ++range_index) {
+             range_index < request.buffers.size(); ++range_index) {
             request_slices.emplace_back(
-                Slice{request.destination_buffers[range_index],
-                      request.range_sizes[range_index]});
+                Slice{request.buffers[range_index],
+                      request.sizes[range_index]});
             request_offsets.push_back(
-                static_cast<uint64_t>(request.source_offsets[range_index]));
+                static_cast<uint64_t>(request.src_offsets[range_index]));
         }
-        replicas.push_back(request.selected_replica);
+        replicas.push_back(request.replica);
         if (select_by_destination)
-            query_results.push_back(&request.cached_query_result);
+            query_results.push_back(&request.query_result);
         destination_slices.push_back(std::move(request_slices));
         source_offsets.push_back(std::move(request_offsets));
     }
@@ -7458,7 +7767,7 @@ void RealClient::execute_session_memory_range_reads(
     if (!SessionBackendResultCountMatches(
             "Session memory range", requests.size(), transfer_results.size())) {
         for (const auto &request : requests) {
-            results[request.result_index] =
+            results[request.original_idx] =
                 static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
         }
         return;
@@ -7470,177 +7779,33 @@ void RealClient::execute_session_memory_range_reads(
          ++request_index) {
         const auto &request = requests[request_index];
         if (!transfer_results[request_index]) {
-            results[request.result_index] = static_cast<int>(
+            results[request.original_idx] = static_cast<int>(
                 toInt(transfer_results[request_index].error()));
         } else if (completion_time >= request.lease_deadline) {
-            mark_get_session_lease_expired_locked(request, results);
+            results[request.original_idx] = static_cast<int>(toInt(ErrorCode::SESSION_MEMORY_TRANSFER_LEASE_EXPIRED));
+            get_sessions_.erase(request.key);
         } else {
-            results[request.result_index] =
+            results[request.original_idx] =
                 static_cast<int>(transfer_results[request_index].value());
         }
     }
 }
 
-RealClient::DfsSessionStagingArena RealClient::build_dfs_session_staging_arena(
-    const std::vector<SessionRangeReadRequest> &requests,
-    std::vector<int> &results) {
-    constexpr size_t kObjectAlignment = 64;
-    DfsSessionStagingArena staging_arena;
-    size_t arena_size = 0;
-    std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>>
-        ranges_by_key;
-    std::unordered_map<std::string, const SessionRangeReadRequest *>
-        first_request;
-    for (const auto &request : requests) {
-        auto &ranges = ranges_by_key[request.object_key];
-        for (size_t range_index = 0;
-             range_index < request.source_offsets.size(); ++range_index) {
-            ranges.emplace_back(request.source_offsets[range_index],
-                                request.range_sizes[range_index]);
-        }
-        first_request.emplace(request.object_key, &request);
-    }
-    for (const auto &[object_key, ranges] : ranges_by_key) {
-        auto window = BoundingValueWindow(ranges);
-        const auto *request = first_request.at(object_key);
-        const uint64_t object_size =
-            calculate_total_size(request->selected_replica);
-        if (!window || window->offset > object_size ||
-            window->length > object_size - window->offset ||
-            window->length >
-                static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-            fail_file_backed_requests_for_key(
-                requests, object_key, ErrorCode::INVALID_PARAMS, results);
-            continue;
-        }
-        const size_t window_length = static_cast<size_t>(window->length);
-        const size_t padding =
-            (kObjectAlignment - arena_size % kObjectAlignment) %
-            kObjectAlignment;
-        if (padding > std::numeric_limits<size_t>::max() - arena_size ||
-            window_length >
-                std::numeric_limits<size_t>::max() - arena_size - padding) {
-            fail_file_backed_requests_for_key(
-                requests, object_key, ErrorCode::BUFFER_OVERFLOW, results);
-            continue;
-        }
 
-        arena_size += padding;
-        staging_arena.object_offsets.emplace(object_key, arena_size);
-        staging_arena.window_offsets.emplace(object_key, window->offset);
-        staging_arena.window_lengths.emplace(object_key, window->length);
-        arena_size += window_length;
-        staging_arena.object_keys.push_back(object_key);
-        staging_arena.cached_query_results.push_back(FilterQueryResult(
-            request->cached_query_result, request->selected_replica));
-    }
 
-    staging_arena.staging_buffer = AcquireSessionStaging(
-        file_storage_, client_buffer_allocator_, arena_size,
-        session_range_requests_target_device(requests));
-    if (!staging_arena.object_keys.empty() && !staging_arena.staging_buffer) {
-        for (const auto &object_key : staging_arena.object_keys) {
-            fail_file_backed_requests_for_key(
-                requests, object_key, ErrorCode::NO_AVAILABLE_HANDLE, results);
-        }
-        return staging_arena;
-    }
-    if (!staging_arena.staging_buffer) return staging_arena;
 
-    for (const auto &request : requests) {
-        if (staging_arena.object_slices.count(request.object_key) != 0 ||
-            staging_arena.object_offsets.count(request.object_key) == 0) {
-            continue;
-        }
 
-        const uint64_t window_length =
-            staging_arena.window_lengths.at(request.object_key);
-        staging_arena.object_slices.emplace(
-            request.object_key,
-            std::vector<Slice>{
-                Slice{static_cast<char *>(staging_arena.staging_buffer->ptr()) +
-                          staging_arena.object_offsets.at(request.object_key),
-                      static_cast<size_t>(window_length)}});
-    }
-    return staging_arena;
-}
 
-bool RealClient::session_range_requests_target_device(
-    const std::vector<SessionRangeReadRequest> &requests) const {
-    auto runtime_accelerator =
-        device::GetAcceleratorRegistry().RuntimeAccelerators();
-    for (const auto &request : requests) {
-        for (const void *destination : request.destination_buffers) {
-            if (runtime_accelerator.FindDeviceForPointer(destination)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
-void RealClient::execute_session_dfs_range_reads(
-    const std::vector<SessionRangeReadRequest> &requests,
-    std::vector<int> &results) {
-    if (requests.empty()) return;
 
-    auto staging_arena = build_dfs_session_staging_arena(requests, results);
-    if (!staging_arena.staging_buffer) return;
 
-    std::vector<Replica::Descriptor> replicas;
-    std::vector<Slice> windows;
-    std::vector<uint64_t> offsets;
-    replicas.reserve(staging_arena.object_keys.size());
-    windows.reserve(staging_arena.object_keys.size());
-    offsets.reserve(staging_arena.object_keys.size());
-    for (const auto &object_key : staging_arena.object_keys) {
-        const SessionRangeReadRequest *request = nullptr;
-        for (const auto &candidate : requests) {
-            if (candidate.object_key == object_key) {
-                request = &candidate;
-                break;
-            }
-        }
-        if (request == nullptr) continue;
-        replicas.push_back(request->selected_replica);
-        windows.push_back(staging_arena.object_slices.at(object_key).front());
-        offsets.push_back(staging_arena.window_offsets.at(object_key));
-    }
-    auto read_results = client_->BatchReadFileReplicaRanges(
-        staging_arena.object_keys, replicas, windows, offsets);
-    if (!SessionBackendResultCountMatches("Session DFS range read",
-                                          staging_arena.object_keys.size(),
-                                          read_results.size())) {
-        for (const auto &object_key : staging_arena.object_keys) {
-            fail_file_backed_requests_for_key(
-                requests, object_key, ErrorCode::INTERNAL_ERROR, results);
-        }
-        return;
-    }
 
-    for (size_t object_index = 0;
-         object_index < staging_arena.object_keys.size(); ++object_index) {
-        const auto &object_key = staging_arena.object_keys[object_index];
-        if (!read_results[object_index]) {
-            fail_file_backed_requests_for_key(
-                requests, object_key, read_results[object_index].error(),
-                results);
-            continue;
-        }
 
-        const void *staging_buffer =
-            static_cast<const char *>(staging_arena.staging_buffer->ptr()) +
-            staging_arena.object_offsets.at(object_key);
-        const uint64_t window_offset =
-            staging_arena.window_offsets.at(object_key);
-        for (const auto &request : requests) {
-            if (request.object_key == object_key) {
-                complete_staged_session_range_read(request, staging_buffer,
-                                                   window_offset, results);
-            }
-        }
-    }
-}
+
+
+
+
+
 
 void RealClient::execute_session_local_disk_range_reads(
     const std::vector<SessionRangeReadRequest> &requests,
@@ -7660,16 +7825,16 @@ void RealClient::execute_session_local_disk_range_reads(
         endpoint_plans;
     for (const auto &request : requests) {
         const uint64_t total_size =
-            calculate_total_size(request.selected_replica);
+            calculate_total_size(request.replica);
         if (total_size > uint64_t(std::numeric_limits<int64_t>::max())) {
-            results[request.result_index] =
+            results[request.original_idx] =
                 static_cast<int>(toInt(ErrorCode::BUFFER_OVERFLOW));
             continue;
         }
         const auto &endpoint =
-            request.selected_replica.get_local_disk_descriptor()
+            request.replica.get_local_disk_descriptor()
                 .transport_endpoint;
-        auto &plan = endpoint_plans[endpoint][request.object_key];
+        auto &plan = endpoint_plans[endpoint][request.key];
         if (plan.key_requests.empty()) {
             plan.object_size = static_cast<int64_t>(total_size);
         }
@@ -7689,10 +7854,10 @@ void RealClient::execute_session_local_disk_range_reads(
             std::vector<std::pair<size_t, size_t>> ranges;
             for (const auto *request : plan.key_requests) {
                 for (size_t range_index = 0;
-                     range_index < request->source_offsets.size();
+                     range_index < request->src_offsets.size();
                      ++range_index) {
-                    ranges.emplace_back(request->source_offsets[range_index],
-                                        request->range_sizes[range_index]);
+                    ranges.emplace_back(request->src_offsets[range_index],
+                                        request->sizes[range_index]);
                 }
             }
             auto window = BoundingValueWindow(ranges);
@@ -7708,7 +7873,7 @@ void RealClient::execute_session_local_disk_range_reads(
                 window->length > static_cast<uint64_t>(
                                      std::numeric_limits<int64_t>::max())) {
                 for (const auto *request : plan.key_requests) {
-                    results[request->result_index] =
+                    results[request->original_idx] =
                         static_cast<int>(toInt(ErrorCode::INVALID_PARAMS));
                 }
                 continue;
@@ -7730,7 +7895,7 @@ void RealClient::execute_session_local_disk_range_reads(
         if (!restored) {
             for (const auto &key : restore_keys) {
                 for (const auto *request : keys.at(key).key_requests) {
-                    results[request->result_index] =
+                    results[request->original_idx] =
                         static_cast<int>(toInt(restored.error()));
                 }
             }
@@ -7761,13 +7926,13 @@ void RealClient::execute_session_local_disk_range_reads(
                 std::vector<Slice> &slices = range_slices[it->second];
                 std::vector<uint64_t> &offsets = range_offsets[it->second];
                 for (size_t range_index = 0;
-                     range_index < request->destination_buffers.size();
+                     range_index < request->buffers.size();
                      ++range_index) {
                     slices.emplace_back(
-                        Slice{request->destination_buffers[range_index],
-                              request->range_sizes[range_index]});
+                        Slice{request->buffers[range_index],
+                              request->sizes[range_index]});
                     offsets.push_back(static_cast<uint64_t>(
-                        request->source_offsets[range_index] -
+                        request->src_offsets[range_index] -
                         static_cast<size_t>(plan.window_offset)));
                 }
             }
@@ -7781,7 +7946,7 @@ void RealClient::execute_session_local_disk_range_reads(
             for (const auto &[key, plan] : keys) {
                 (void)key;
                 for (const auto *request : plan.key_requests) {
-                    results[request->result_index] =
+                    results[request->original_idx] =
                         static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR));
                 }
             }
@@ -7790,7 +7955,7 @@ void RealClient::execute_session_local_disk_range_reads(
         for (size_t k = 0; k < transfer.size(); ++k) {
             const auto *request = entry_requests[k];
             if (!transfer[k]) {
-                results[request->result_index] =
+                results[request->original_idx] =
                     static_cast<int>(toInt(transfer[k].error()));
                 continue;
             }
@@ -7801,11 +7966,11 @@ void RealClient::execute_session_local_disk_range_reads(
             // guard.
             if (invalidate_expired_get_session(*request, results)) continue;
             if (lease.LeaseExpired()) {
-                results[request->result_index] =
+                results[request->original_idx] =
                     static_cast<int>(toInt(ErrorCode::OBJECT_HAS_LEASE));
                 continue;
             }
-            results[request->result_index] =
+            results[request->original_idx] =
                 static_cast<int>(transfer[k].value());
         }
     }
@@ -7825,13 +7990,13 @@ void RealClient::execute_session_disk_range_reads(
     std::unordered_map<std::string, const SessionRangeReadRequest *>
         first_request;
     for (const auto &request : requests) {
-        auto &ranges = ranges_by_key[request.object_key];
+        auto &ranges = ranges_by_key[request.key];
         for (size_t range_index = 0;
-             range_index < request.source_offsets.size(); ++range_index) {
-            ranges.emplace_back(request.source_offsets[range_index],
-                                request.range_sizes[range_index]);
+             range_index < request.src_offsets.size(); ++range_index) {
+            ranges.emplace_back(request.src_offsets[range_index],
+                                request.sizes[range_index]);
         }
-        first_request.emplace(request.object_key, &request);
+        first_request.emplace(request.key, &request);
     }
 
     std::vector<std::string> batch_keys;
@@ -7843,7 +8008,7 @@ void RealClient::execute_session_disk_range_reads(
         const auto *request = first_request.at(object_key);
         auto window = BoundingValueWindow(ranges);
         const uint64_t object_size =
-            calculate_total_size(request->selected_replica);
+            calculate_total_size(request->replica);
         if (!window || window->offset > object_size ||
             window->length > object_size - window->offset ||
             window->length > std::numeric_limits<size_t>::max()) {
@@ -7869,7 +8034,7 @@ void RealClient::execute_session_disk_range_reads(
         batch_keys.push_back(object_key);
         windows.push_back(Slice{handle->ptr(), window->length});
         offsets.push_back(window->offset);
-        replicas.push_back(request->selected_replica);
+        replicas.push_back(request->replica);
         plans.emplace(object_key, DiskPlan{window->offset, std::move(handle)});
     }
 
@@ -7896,7 +8061,7 @@ void RealClient::execute_session_disk_range_reads(
         }
         const auto &plan = plans.at(object_key);
         for (const auto &request : requests) {
-            if (request.object_key == object_key) {
+            if (request.key == object_key) {
                 complete_staged_session_range_read(request, plan.handle->ptr(),
                                                    plan.window_offset, results);
             }
@@ -7908,17 +8073,17 @@ tl::expected<void, ErrorCode> RealClient::scatter_session_range_read(
     const SessionRangeReadRequest &request, const void *staging_buffer,
     uint64_t window_offset) const {
     for (size_t range_index = 0;
-         range_index < request.destination_buffers.size(); ++range_index) {
-        if (request.source_offsets[range_index] < window_offset) {
+         range_index < request.buffers.size(); ++range_index) {
+        if (request.src_offsets[range_index] < window_offset) {
             return tl::unexpected(ErrorCode::INVALID_PARAMS);
         }
         const void *source = static_cast<const char *>(staging_buffer) +
-                             (request.source_offsets[range_index] -
+                             (request.src_offsets[range_index] -
                               static_cast<size_t>(window_offset));
         if (auto copy = scatter_host_to_maybe_device(
-                request.destination_buffers[range_index], source,
-                request.range_sizes[range_index],
-                "session file-backed range read, key: " + request.object_key);
+                request.buffers[range_index], source,
+                request.sizes[range_index],
+                "session file-backed range read, key: " + request.key);
             !copy) {
             return tl::unexpected(copy.error());
         }
@@ -7934,13 +8099,13 @@ void RealClient::complete_staged_session_range_read(
     auto scatter_result =
         scatter_session_range_read(request, staging_buffer, window_offset);
     if (!scatter_result) {
-        results[request.result_index] =
+        results[request.original_idx] =
             static_cast<int>(toInt(scatter_result.error()));
         return;
     }
 
     if (invalidate_expired_get_session(request, results)) return;
-    results[request.result_index] = static_cast<int>(request.transferred_bytes);
+    results[request.original_idx] = static_cast<int>(request.transferred_bytes);
 }
 
 bool RealClient::invalidate_expired_get_session(
@@ -7955,17 +8120,17 @@ bool RealClient::invalidate_expired_get_session(
 
 void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
-    results[request.result_index] =
-        static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-    get_sessions_.erase(request.object_key);
+    results[request.original_idx] =
+        static_cast<int>(toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED));
+    get_sessions_.erase(request.key);
 }
 
 void RealClient::fail_file_backed_requests_for_key(
     const std::vector<SessionRangeReadRequest> &requests,
     const std::string &object_key, ErrorCode error, std::vector<int> &results) {
     for (const auto &request : requests) {
-        if (request.object_key == object_key) {
-            results[request.result_index] = static_cast<int>(toInt(error));
+        if (request.key == object_key) {
+            results[request.original_idx] = static_cast<int>(toInt(error));
         }
     }
 }
@@ -7982,25 +8147,176 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         return results;
     }
 
-    auto requests = prepare_session_range_read_requests(
-        keys, all_buffers, all_sizes, all_src_offsets, results);
-    auto read_plan =
-        classify_session_range_read_requests(std::move(requests), results);
+    // Re-select only captured DFS sessions after DFS is disabled. Other
+    // media retain the admitted snapshot and its original lease.
+    if (!client_->DfsReadAllowed()) {
+        std::vector<std::string> dfs_keys;
+        std::vector<size_t> dfs_indices;
+        {
+            std::lock_guard<std::mutex> lock(session_mutex_);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto it = get_sessions_.find(keys[i]);
+                if (it != get_sessions_.end() && !it->second.replicas.empty() &&
+                    it->second.replicas.front().is_dfs_replica()) {
+                    dfs_keys.push_back(keys[i]);
+                    dfs_indices.push_back(i);
+                }
+            }
+        }
+        if (!dfs_keys.empty()) {
+            const auto reselected = batch_get_session_start(dfs_keys);
+            if (reselected.size() != dfs_keys.size()) {
+                return std::vector<int>(keys.size(), static_cast<int>(toInt(ErrorCode::INTERNAL_ERROR)));
+            }
+            for (size_t i = 0; i < reselected.size(); ++i) {
+                if (reselected[i] != 0) results[dfs_indices[i]] = reselected[i];
+            }
+        }
+    }
 
-    execute_session_memory_range_reads(read_plan.memory_requests, results);
-    execute_session_dfs_range_reads(read_plan.dfs_requests, results);
-    execute_session_local_disk_range_reads(read_plan.local_disk_requests,
-                                           results);
-    execute_session_disk_range_reads(read_plan.disk_requests, results);
+    SessionRangeReadContext context;
+    context.timing_start = std::chrono::steady_clock::now();
+    context.cache_gc_done = context.timing_start;
+    context.trace_id =
+        dfs_read_trace_enabled() ? NextDfsReadTraceId() : uint64_t{0};
+    context.record_access = client_->MetricsEnabled();
+
+    auto requests = prepare_session_range_read_requests(
+        keys, all_buffers, all_sizes, all_src_offsets, results, context);
+    auto plan =
+        classify_session_range_read_requests(std::move(requests), results);
+    execute_session_memory_range_reads(plan.memory_requests, results);
+    context.memory_done = std::chrono::steady_clock::now();
+    execute_session_dfs_range_reads(plan.dfs_requests, results,
+                                    context.trace_id);
+    execute_session_local_disk_range_reads(plan.local_disk_requests, results);
+    execute_session_disk_range_reads(plan.disk_requests, results);
+    record_session_range_accesses(keys, all_buffers, all_sizes, all_src_offsets,
+                                  results, context);
+    context.access_done = std::chrono::steady_clock::now();
+    trace_session_range_reads(keys, all_sizes, plan.memory_requests.size(),
+                              plan.dfs_requests.size(), context);
     return results;
 }
 
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    for (const auto &key : keys) {
-        get_sessions_.erase(key);
+    struct DirectAccessObservation {
+        std::string source;
+        bool success;
+        uint64_t bytes;
+    };
+    const bool record_access = client_ && client_->MetricsEnabled();
+    std::vector<DirectAccessObservation> access_observations;
+    if (record_access) {
+        access_observations.reserve(keys.size());
+    }
+    const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
+    std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
+    if (prefetch_cache_enabled) {
+        detached_prefetch_buffers.reserve(keys.size());
+    }
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        std::unordered_set<std::string> ended_keys;
+        if (record_access) {
+            ended_keys.reserve(keys.size());
+        }
+        for (const auto &key : keys) {
+            if (record_access) {
+                if (!ended_keys.insert(key).second) continue;
+                auto access_it = get_session_access_records_.find(key);
+                if (access_it != get_session_access_records_.end()) {
+                    const auto &record = access_it->second;
+                    access_observations.push_back(
+                        {record.source, record.success,
+                         record.success ? record.bytes : 0});
+                    get_session_access_records_.erase(access_it);
+                }
+            }
+            get_sessions_.erase(key);
+            if (prefetch_cache_enabled) {
+                DetachPrefetchedSessionBuffer(
+                    get_session_prefetch_cache_, key,
+                    detached_prefetch_buffers);
+            }
+        }
+    }
+    for (const auto &observation : access_observations) {
+        client_->ObserveDirectAccess(observation.source, observation.success,
+                                     observation.bytes);
     }
     return 0;
+}
+
+void RealClient::process_session_disk_dfs_reads(
+    std::vector<NonMemReadEntry *> &entries, std::vector<int> &results,
+    uint64_t trace_id, bool prefetch_only) {
+    std::vector<SessionRangeReadRequest> requests;
+    requests.reserve(entries.size());
+    for (const auto *entry : entries) {
+        requests.push_back(*entry);
+    }
+    execute_session_dfs_range_reads(requests, results, trace_id, prefetch_only);
+}
+
+void RealClient::execute_session_dfs_range_reads(
+    std::vector<SessionRangeReadRequest> &requests, std::vector<int> &results,
+    uint64_t trace_id, bool prefetch_only) {
+    if (requests.empty()) return;
+
+    std::vector<SessionRangeReadRequest *> entries;
+    entries.reserve(requests.size());
+    for (auto &request : requests) entries.push_back(&request);
+
+    std::shared_lock<std::shared_mutex> dfs_read_lock(
+        dfs_read_lifecycle_mutex_);
+    if (closed_.load(std::memory_order_acquire) || dfs_read_shutting_down_ ||
+        !dfs_h2d_stream_pool_) {
+        for (auto *entry : entries) {
+            results[entry->original_idx] =
+                static_cast<int>(toInt(ErrorCode::TRANSFER_FAIL));
+        }
+        return;
+    }
+
+    if (prefetch_only) {
+        execute_session_dfs_range_reads_batch(
+            entries, results, trace_id, true, 1, 1, 0, 0);
+        return;
+    }
+
+    const size_t chunk_limit_bytes = dfs_read_chunk_size_;
+
+    size_t request_planned_bytes = 0;
+    auto chunks = PlanDfsReadChunks(
+        entries, chunk_limit_bytes, request_planned_bytes);
+
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        const ErrorCode chunk_error = execute_session_dfs_range_reads_batch(
+            chunks[i], results, trace_id, false, i + 1, chunks.size(),
+            chunk_limit_bytes, request_planned_bytes);
+        if (chunk_error != ErrorCode::DFS_BATCH_GET_TIMEOUT &&
+            chunk_error != ErrorCode::DFS_BATCH_GET_ADMISSION_TIMEOUT) {
+            continue;
+        }
+
+        size_t skipped_entries = 0;
+        for (size_t remaining = i + 1; remaining < chunks.size(); ++remaining) {
+            for (const auto *entry : chunks[remaining]) {
+                results[entry->original_idx] =
+                    static_cast<int>(toInt(chunk_error));
+                ++skipped_entries;
+            }
+        }
+        LOG(ERROR) << "Stopping chunked DFS restore after timeout: trace_id="
+                   << trace_id << ", failed_chunk=" << i + 1 << "/"
+                   << chunks.size() << ", skipped_chunks="
+                   << chunks.size() - i - 1
+                   << ", skipped_entries=" << skipped_entries
+                   << ", error=" << toString(chunk_error) << " ("
+                   << toInt(chunk_error) << ")";
+        break;
+    }
 }
 
 void RealClient::wait_session_put_idle(std::unique_lock<std::mutex> &lock,
@@ -8089,6 +8405,7 @@ std::vector<int> RealClient::batch_put_session_start(
     auto start_responses =
         client_->StartBatchPutForSizes(start_keys, start_sizes, start_config);
     std::vector<std::string> keys_to_revoke;
+    std::vector<UUID> revoke_epochs;
     std::vector<std::string> hot_keys_to_remove;
     {
         std::lock_guard<std::mutex> lock(session_mutex_);
@@ -8110,6 +8427,7 @@ std::vector<int> RealClient::batch_put_session_start(
             if (!has_memory_replica) {
                 hot_keys_to_remove.push_back(keys[i]);
                 keys_to_revoke.push_back(keys[i]);
+                revoke_epochs.push_back(DfsSessionEpoch(replicas));
                 results[i] =
                     static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
                 continue;
@@ -8125,7 +8443,8 @@ std::vector<int> RealClient::batch_put_session_start(
         client_->GetHotCache()->RemoveHotKeys(hot_keys_to_remove);
     }
     if (!keys_to_revoke.empty()) {
-        (void)client_->BatchPutRevoke(keys_to_revoke);
+        (void)client_->BatchPutRevoke(keys_to_revoke, ReplicaType::ALL,
+                                      revoke_epochs);
     }
     return results;
 }
@@ -8235,7 +8554,8 @@ std::vector<int> RealClient::batch_put_session_end(
 
     std::vector<std::string> end_keys;
     std::vector<size_t> end_indices;
-    std::vector<char> has_nof;
+    std::vector<UUID> end_epochs;
+    std::vector<char> has_nof;  // parallel to end_keys
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -8262,6 +8582,7 @@ std::vector<int> RealClient::batch_put_session_end(
                 continue;
             }
             end_keys.push_back(keys[i]);
+            end_epochs.push_back(DfsSessionEpoch(it->second.replicas));
             end_indices.push_back(i);
             has_nof.push_back(static_cast<char>(nof));
         }
@@ -8278,7 +8599,8 @@ std::vector<int> RealClient::batch_put_session_end(
     for (const auto &key : end_keys) {
         end_metas.emplace_back(ObjectMeta{key, std::nullopt});
     }
-    auto end_responses = client_->BatchPutEnd(end_metas, ReplicaType::MEMORY);
+    auto end_responses =
+        client_->BatchPutEnd(end_metas, ReplicaType::MEMORY, end_epochs);
     if (end_responses.size() != end_keys.size()) {
         for (size_t j = 0; j < end_keys.size(); ++j) {
             results[end_indices[j]] = tl::unexpected(ErrorCode::RPC_FAIL);
@@ -8288,6 +8610,7 @@ std::vector<int> RealClient::batch_put_session_end(
 
     std::vector<std::string> nof_revoke_keys;
     std::vector<size_t> nof_revoke_end_indices;
+    std::vector<UUID> nof_revoke_epochs;
     nof_revoke_keys.reserve(end_keys.size());
     nof_revoke_end_indices.reserve(end_keys.size());
     for (size_t j = 0; j < end_keys.size(); ++j) {
@@ -8298,6 +8621,7 @@ std::vector<int> RealClient::batch_put_session_end(
         }
         if (has_nof[j]) {
             nof_revoke_keys.push_back(end_keys[j]);
+            nof_revoke_epochs.push_back(end_epochs[j]);
             nof_revoke_end_indices.push_back(j);
             continue;
         }
@@ -8312,8 +8636,8 @@ std::vector<int> RealClient::batch_put_session_end(
         return ToPyResults(results);
     }
 
-    auto nof_revoke_responses =
-        client_->BatchPutRevoke(nof_revoke_keys, ReplicaType::NOF_SSD);
+    auto nof_revoke_responses = client_->BatchPutRevoke(
+        nof_revoke_keys, ReplicaType::NOF_SSD, nof_revoke_epochs);
     if (nof_revoke_responses.size() != nof_revoke_keys.size()) {
         for (size_t k = 0; k < nof_revoke_keys.size(); ++k) {
             const size_t j = nof_revoke_end_indices[k];
@@ -8349,6 +8673,7 @@ std::vector<int> RealClient::batch_put_session_revoke(
 
     std::vector<std::string> revoke_keys;
     std::vector<size_t> revoke_indices;
+    std::vector<UUID> revoke_epochs;
     {
         std::unique_lock<std::mutex> lock(session_mutex_);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -8359,6 +8684,7 @@ std::vector<int> RealClient::batch_put_session_revoke(
             }
             it->second.writable = false;
             revoke_keys.push_back(keys[i]);
+            revoke_epochs.push_back(DfsSessionEpoch(it->second.replicas));
             revoke_indices.push_back(i);
         }
         if (!revoke_keys.empty()) {
@@ -8373,7 +8699,7 @@ std::vector<int> RealClient::batch_put_session_revoke(
         client_->GetHotCache()->RemoveHotKeys(revoke_keys);
     }
     auto revoke_responses =
-        client_->BatchPutRevoke(revoke_keys, ReplicaType::ALL);
+        client_->BatchPutRevoke(revoke_keys, ReplicaType::ALL, revoke_epochs);
     std::lock_guard<std::mutex> lock(session_mutex_);
     if (revoke_responses.size() != revoke_keys.size()) {
         for (size_t j = 0; j < revoke_keys.size(); ++j) {
@@ -8700,7 +9026,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
 
         auto batch_get_results = client_->BatchGet(
-            batch_keys, batch_query_results, batch_slices, group_by_target);
+            batch_keys, batch_query_results, batch_slices, false, nullptr, group_by_target);
 
         for (size_t j = 0; j < batch_get_results.size(); ++j) {
             const auto &op = valid_operations[dedup.primaries[j]];
@@ -8864,7 +9190,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             std::unordered_map<std::string, std::vector<Slice>>
                 disk_batch_slices;
             std::vector<std::string> disk_key_order;
-            std::unordered_map<std::string, std::unique_ptr<BufferHandle>>
+            std::unordered_map<std::string, std::shared_ptr<BufferHandle>>
                 temp_handles;
 
             for (auto &[key, op] : valid_local_disk_ops) {
@@ -8883,7 +9209,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                     continue;
                 }
                 auto handle =
-                    std::make_unique<BufferHandle>(std::move(*alloc_result));
+                    std::make_shared<BufferHandle>(std::move(*alloc_result));
                 std::vector<Slice> disk_slices;
                 allocateSlices(disk_slices, replica, handle->ptr());
                 disk_batch_keys.push_back(key);
@@ -8895,9 +9221,14 @@ RealClient::batch_get_into_multi_buffers_internal(
             }
 
             if (!disk_batch_keys.empty()) {
-                auto disk_results =
-                    client_->BatchGet(disk_batch_keys, disk_batch_qrs,
-                                      disk_batch_slices, group_by_target);
+                std::unordered_map<std::string, std::shared_ptr<void>>
+                    disk_buffer_owners;
+                for (const auto &[key, handle] : temp_handles) {
+                    disk_buffer_owners.emplace(key, handle);
+                }
+                auto disk_results = client_->BatchGet(
+                    disk_batch_keys, disk_batch_qrs, disk_batch_slices,
+                    false, &disk_buffer_owners, group_by_target);
 
                 for (size_t di = 0; di < disk_key_order.size(); ++di) {
                     const auto &key = disk_key_order[di];
@@ -9157,7 +9488,9 @@ void RealClient::handle_ipc_shm_fd_request(UdsConnection &connection) {
 
 std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
-    auto query_result = client_->Query(key);
+    const bool allow_dfs = client_->DfsReadAllowed();
+    auto query_result =
+        ApplyDfsReadVisibility(client_->Query(key), allow_dfs);
     if (!query_result) {
         std::vector<Replica::Descriptor> replica_list = {};
         if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
@@ -9179,7 +9512,7 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
 
 std::map<std::string, std::vector<Replica::Descriptor>>
 RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results = batch_query(keys);
     std::map<std::string, std::vector<Replica::Descriptor>> replica_map;
     if (query_results.size() != keys.size()) {
         LOG(ERROR) << "Batch query response size mismatch in "
@@ -9206,7 +9539,7 @@ std::vector<CachedQueryResultResponse> RealClient::batch_get_query_results(
         return std::vector<CachedQueryResultResponse>(
             keys.size(), CachedQueryResultResponse(ErrorCode::INVALID_PARAMS));
     }
-    auto query_results = client_->BatchQuery(keys);
+    auto query_results = batch_query(keys);
     std::vector<CachedQueryResultResponse> cached_results;
     cached_results.reserve(keys.size());
     if (query_results.size() != keys.size()) {

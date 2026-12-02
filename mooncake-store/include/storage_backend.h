@@ -213,7 +213,19 @@ struct FileStorageConfig {
     // Size of the local client-side buffer (used for caching or batching)
     int64_t local_buffer_size = 1280 * kMB;  // ~1.2 GB
 
-    int64_t pinned_restore_arena_size = 0;
+    // Unified pinned+mapped backing shared by DFS read, prefetch and write.
+    int64_t unified_buffer_size = 12LL * 1024 * 1024 * 1024;
+    double prefetch_capacity_ratio = 0.5;
+
+    // Read/write request chunk sizes; these are not backing capacities.
+    int64_t read_chunk_size = 1LL * 1024 * 1024 * 1024;
+    int64_t write_chunk_size = 1LL * 1024 * 1024 * 1024;
+
+    // How many aligned chunks the admission budgets hold back: read protection
+    // reserves this many read chunks for concurrent reads, write protection
+    // carves this many write chunks out of the prefetch budget.
+    int64_t read_protection_chunks = 4;
+    int64_t write_protection_chunks = 1;
 
     // Limits for scanning and iteration operations
     int64_t scanmeta_iterator_keys_limit =
@@ -226,6 +238,7 @@ struct FileStorageConfig {
 
     // Interval between heartbeats sent to the control plane (in seconds)
     uint32_t heartbeat_interval_seconds = 10;
+
 
     // Interval between client_buffer_gc (in seconds)
     uint32_t client_buffer_gc_interval_seconds = 1;
@@ -246,7 +259,7 @@ struct FileStorageConfig {
     // Validates the configuration for correctness and consistency
     bool Validate() const;
 
-    bool ValidatePath(std::string path) const;
+    bool ValidatePath(std::string path, bool require_available = true) const;
 
     /**
      * @brief Creates a config instance by reading values from environment
@@ -1679,6 +1692,7 @@ class OffsetAllocatorStorageBackend : public StorageBackendInterface {
 };
 
 tl::expected<std::shared_ptr<StorageBackendInterface>, ErrorCode>
-CreateStorageBackend(const FileStorageConfig& config);
+CreateStorageBackend(const FileStorageConfig& config,
+                     const std::string& dfs_root_identity = {});
 
 }  // namespace mooncake
