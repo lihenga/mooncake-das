@@ -3641,6 +3641,17 @@ PYBIND11_MODULE(_store, m) {
             },
             "\"ready\" or the reason the DFS prefetch arena is unavailable.")
         .def(
+            "warmup_dfs_h2d",
+            [](MooncakeStorePyWrapper &self, int32_t device_id) {
+                if (!self.is_client_initialized()) return -1;
+                py::gil_scoped_release release;
+                return self.store_->warmup_dfs_h2d(device_id);
+            },
+            py::arg("device_id"),
+            "Startup-only: warm existing DFS H2D resources on this thread "
+            "without allocating another unified buffer. Returns 0 on success "
+            "or when no DFS arena exists, -1 on failure or unsupported clients.")
+        .def(
             "prepare_dfs_unified_buffer",
             [](MooncakeStorePyWrapper &self, int32_t device_id,
                int64_t size_bytes) {

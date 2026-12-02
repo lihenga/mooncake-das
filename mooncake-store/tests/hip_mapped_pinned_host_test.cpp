@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <glog/logging.h>
 
 #include <algorithm>
 #include <cctype>
@@ -27,7 +28,10 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "device/accelerator_registry.h"
@@ -35,6 +39,7 @@
 #include "pinned_buffer_pool.h"
 #include "prepared_unified_buffer.h"
 #include "real_client.h"
+#include "runtime_log_config.h"
 #include "shared_segment/host_memfd.h"
 
 namespace mooncake {
@@ -217,6 +222,71 @@ TEST(HipMappedPinnedHostTest, ClientPreparationBeforeSetupHasNoFileStorage) {
 TEST(HipMappedPinnedHostTest, ScatterKernelBatchCarriesExactBytes) {
     GET_HIP_OR_SKIP(hip);
     CheckH2dBatch(hip, 40, /*expect_kernel=*/true);
+}
+
+TEST(HipMappedPinnedHostTest, WarmupLaunchesOnEveryStreamFromLoadThread) {
+    GET_HIP_OR_SKIP(hip);
+    ASSERT_TRUE(std::ifstream(KernelPath()).good());
+    auto buffer = PinnedBufferPool::AllocatePinned(2 * 1024 * 1024, true);
+    ASSERT_NE(buffer.data, nullptr);
+
+    struct Streams {
+        const device::AcceleratorDevice* device;
+        std::vector<void*> values;
+        ~Streams() {
+            for (void* stream : values) {
+                device->SynchronizeStream(stream);
+                device->DestroyStream(stream);
+            }
+        }
+    } streams{hip, {}};
+    for (int i = 0; i < 4; ++i) {
+        void* stream = nullptr;
+        ASSERT_TRUE(hip->CreateStream(&stream));
+        streams.values.push_back(stream);
+    }
+    struct SubmitLogSink : google::LogSink {
+        bool previous_trace = GetDfsReadTraceEnabled();
+        std::mutex mutex;
+        std::vector<std::string> submissions;
+        SubmitLogSink() {
+            SetDfsReadTraceEnabled(true);
+            google::AddLogSink(this);
+        }
+        ~SubmitLogSink() override {
+            google::RemoveLogSink(this);
+            SetDfsReadTraceEnabled(previous_trace);
+        }
+        void send(google::LogSeverity, const char*, const char*, int,
+                  const struct tm*, const char* message,
+                  size_t length) override {
+            std::string text(message, length);
+            if (text.find("DFS H2D batch submit:") == std::string::npos) return;
+            std::lock_guard<std::mutex> lock(mutex);
+            submissions.push_back(std::move(text));
+        }
+    } sink;
+    bool warmed = false;
+    std::thread worker([&] {
+        hip->SetContext(0);
+        warmed = hip->WarmMappedHostCopyPath(
+            streams.values, buffer.data, buffer.device_data, buffer.capacity);
+    });
+    worker.join();
+    EXPECT_TRUE(warmed);
+    ASSERT_EQ(sink.submissions.size(), streams.values.size());
+    for (void* stream : streams.values) {
+        std::ostringstream expected;
+        expected << " stream=" << stream << " ";
+        EXPECT_EQ(std::count_if(
+                      sink.submissions.begin(), sink.submissions.end(),
+                      [&](const auto& text) {
+                          return text.find(expected.str()) !=
+                                     std::string::npos &&
+                                 text.find("hip_status=0") != std::string::npos;
+                      }),
+                  1);
+    }
 }
 
 TEST(HipMappedPinnedHostTest, DmaBatchCarriesExactBytes) {

@@ -3,6 +3,7 @@
 
 #include "cuda_alike.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include <cstring>
 
 #include "shared_segment/host_memfd.h"
+#include "runtime_log_config.h"
 
 namespace mooncake {
 namespace device {
@@ -266,10 +268,17 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
             }
         }
 
+        const bool trace_enabled = GetDfsReadTraceEnabled();
+        using Clock = std::chrono::steady_clock;
+        const auto module_start =
+            trace_enabled ? Clock::now() : Clock::time_point{};
+        const int device_id = CurrentDeviceId();
         hipFunction_t function = nullptr;
-        if (!LoadCopyFunction(CurrentDeviceId(), &function)) {
+        if (!LoadCopyFunction(device_id, &function)) {
             return AcceleratorDevice::CopyFromHostBatchAsync(ranges, stream);
         }
+        const auto module_done =
+            trace_enabled ? Clock::now() : Clock::time_point{};
 
         struct DeviceRange {
             uint64_t dst_addr;
@@ -317,6 +326,8 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
                                                                  stream);
             }
         }
+        const auto arena_done =
+            trace_enabled ? Clock::now() : Clock::time_point{};
         auto *descriptors = static_cast<DeviceRange *>(host_descriptors);
         for (size_t i = 0; i < ranges.size(); ++i) {
             descriptors[i] = DeviceRange{
@@ -328,9 +339,28 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
         uint64_t range_count = ranges.size();
         void *args[] = {&device_descriptors, &range_count};
         constexpr unsigned int kThreads = 256;
+        const auto launch_start =
+            trace_enabled ? Clock::now() : Clock::time_point{};
         const hipError_t launch_result = hipModuleLaunchKernel(
             function, static_cast<unsigned int>(ranges.size()), 1, 1, kThreads,
             1, 1, 0, hip_stream, args, nullptr);
+        if (trace_enabled) {
+            const auto launch_done = Clock::now();
+            auto elapsed_us = [](auto start, auto end) {
+                return std::chrono::duration_cast<std::chrono::microseconds>(
+                           end - start)
+                    .count();
+            };
+            LOG(INFO) << "DFS H2D batch submit: device=" << device_id
+                      << " stream=" << stream << " ranges=" << ranges.size()
+                      << " from_arena=" << from_arena
+                      << " module_us=" << elapsed_us(module_start, module_done)
+                      << " arena_us=" << elapsed_us(module_done, arena_done)
+                      << " descriptor_us="
+                      << elapsed_us(arena_done, launch_start)
+                      << " launch_us=" << elapsed_us(launch_start, launch_done)
+                      << " hip_status=" << static_cast<int>(launch_result);
+        }
         if (launch_result != hipSuccess) {
             hipGetLastError();
             if (from_arena) {
@@ -594,11 +624,26 @@ class HipAcceleratorDevice final : public ProbeCachedAcceleratorDevice {
                               static_cast<char *>(host_device_alias) +
                                   src_offset});
         }
-        bool used_kernel = false;
-        void *stream = streams.front();
-        const bool warmed =
-            CopyFromHostBatchAsync(ranges, stream, &used_kernel) &&
-            used_kernel && SynchronizeStream(stream);
+        bool warmed = true;
+        for (void *stream : streams) {
+            if (stream == nullptr) {
+                warmed = false;
+                continue;
+            }
+            bool used_kernel = false;
+            const bool copied =
+                CopyFromHostBatchAsync(ranges, stream, &used_kernel);
+            // Even a DMA fallback must finish before the scratch buffer is
+            // reused.
+            const bool synchronized = SynchronizeStream(stream);
+            if (!copied || !used_kernel || !synchronized) {
+                LOG(WARNING)
+                    << "DFS H2D warm-up failed: stream=" << stream
+                    << " copied=" << copied << " used_kernel=" << used_kernel
+                    << " synchronized=" << synchronized;
+                warmed = false;
+            }
+        }
         hipFree(warmup_device);
         if (!warmed) {
             LOG(WARNING) << "DFS H2D warm-up: scatter launch or synchronization "
