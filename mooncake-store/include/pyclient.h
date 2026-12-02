@@ -525,6 +525,10 @@ class PyClient {
         return -1;
     }
 
+    // Startup-only: warm the existing DFS H2D resources on the calling thread
+    // without allocating another unified buffer. Unsupported clients return -1.
+    virtual int warmup_dfs_h2d(int32_t /*device_id*/) { return -1; }
+
     virtual std::vector<int> batch_get_into_multi_buffer_ranges(
         const std::vector<std::string> &keys,
         const std::vector<std::vector<void *>> & /*all_buffers*/,

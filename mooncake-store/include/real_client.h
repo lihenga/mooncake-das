@@ -365,6 +365,8 @@ class RealClient : public PyClient {
     int prepare_dfs_unified_buffer(int32_t device_id,
                                    int64_t size_bytes) override;
 
+    int warmup_dfs_h2d(int32_t device_id) override;
+
     void record_prefetched_tokens(uint64_t tokens) override;
 
     std::vector<int> batch_get_into_multi_buffer_ranges(
