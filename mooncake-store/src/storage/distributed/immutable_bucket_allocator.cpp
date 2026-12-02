@@ -19,6 +19,7 @@
 
 #include <ylt/struct_pb.hpp>
 
+#include "common/shrink_buckets.h"
 #include "crc32c.h"
 #include "master_metric_manager.h"
 #include "config/distributed_storage_config.h"
@@ -182,6 +183,13 @@ std::string ImmutableBucketAllocator::BucketDataPath(int64_t bucket_id) const {
 std::string ImmutableBucketAllocator::BucketMetaPath(int64_t bucket_id) const {
     return fsdir_ + "/" + kBucketFilePrefix + FormatBucketId(bucket_id) +
            kBucketMetaSuffix;
+}
+
+std::string ImmutableBucketAllocator::ResolveFilePath(int shard_idx) const {
+    if (shard_idx < 0 || fsdir_.empty()) {
+        return {};
+    }
+    return BucketDataPath(static_cast<int64_t>(shard_idx));
 }
 
 tl::expected<void, ErrorCode> ImmutableBucketAllocator::Init(
@@ -473,8 +481,8 @@ ImmutableBucketAllocator::RetireAndCreateReplacementAllocator() {
         }
         ready_bucket_ids_.clear();
         delete_queue_.clear();
-        buckets_.clear();
         key_index_.clear();
+        buckets_.clear();
         lru_list_.clear();
         lru_index_.clear();
         low_utilization_buckets_.clear();
@@ -1424,21 +1432,22 @@ ImmutableBucketAllocator::ReserveInBucketLocked(BucketState& bucket,
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
 
-    bucket.entries[key] = entry;
+    auto [entry_it, inserted] = bucket.entries.insert_or_assign(key, entry);
+    (void)inserted;
     total_used_bytes_ += layout->end() - bucket.append_offset;
     bucket.append_offset = layout->end();
     bucket.live_bytes += layout->aligned_size;
     ++bucket.pending_entries;
-    key_index_[key] = bucket.bucket_id;
+    key_index_.insert_or_assign(std::string_view(entry_it->first),
+                                bucket.bucket_id);
 
     // Reservations in the active bucket touch no file at all. A reservation in
     // an already sealed bucket cannot happen (it accepts no allocations), but
     // marking it keeps the invariant local instead of implicit.
     MarkMetaDirtyLocked(bucket);
 
-    auto descriptor = MakeBucketDescriptor(BucketDataPath(bucket.bucket_id),
-                                          *layout, bucket.bucket_id,
-                                          entry.generation);
+    auto descriptor =
+        MakeBucketDescriptor(*layout, bucket.bucket_id, entry.generation);
     return descriptor;
 }
 
@@ -1474,11 +1483,16 @@ void ImmutableBucketAllocator::UnreserveInBucketLocked(
     // rewritten without this entry.
     MarkMetaDirtyLocked(bucket);
 
-    bucket.entries.erase(entry_it);
-
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket.bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket.bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
+    }
+
+    bucket.entries.erase(entry_it);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
     }
 }
 
@@ -1865,7 +1879,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     }
     TrackLowUtilizationLocked(*bucket);
     auto index_it = key_index_.find(key);
-    if (index_it != key_index_.end() && index_it->second == bucket->bucket_id) {
+    const bool erased_index =
+        index_it != key_index_.end() && index_it->second == bucket->bucket_id;
+    if (erased_index) {
         key_index_.erase(index_it);
     }
     // The tombstone must survive a restart so the key cannot come back, but the
@@ -1878,6 +1894,9 @@ void ImmutableBucketAllocator::Free(const std::string& key,
     // revives COMMITTED entries, and the master's own metadata (which no longer
     // references the key) is the authority on visibility.
     MarkMetaDirtyLocked(*bucket);
+    if (erased_index) {
+        ShrinkBucketsIfSparse(key_index_);
+    }
 }
 
 size_t ImmutableBucketAllocator::FlushDirtyMetadata() {
@@ -2223,8 +2242,7 @@ ImmutableBucketAllocator::PrepareInvalidationInternal(int64_t bucket_id) {
             candidate.shard_idx = static_cast<int>(bucket_id);
             candidate.offset = layout->offset;
             candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     bucket_id, entry.generation);
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -2388,11 +2406,10 @@ ImmutableBucketAllocator::PrepareEvictionInternal(
             candidate.key = key;
             candidate.shard_idx = static_cast<int>(victim->bucket_id);
             candidate.offset = layout->offset;
-            // Omit file_path on eviction candidates to avoid per-key heap
-            // allocations; integer layout fields uniquely identify the slot.
-            candidate.descriptor =
-                MakeBucketDescriptor(std::string{}, *layout,
-                                     victim->bucket_id, entry.generation);
+            // Byte-identical to what Allocate handed out, so the master can
+            // match replica metadata field by field.
+            candidate.descriptor = MakeBucketDescriptor(
+                *layout, victim->bucket_id, entry.generation);
             candidates.push_back(std::move(candidate));
         }
 
@@ -2453,6 +2470,7 @@ ImmutableBucketAllocator::CommitEvictionLogical(PendingEviction&& pending) {
     bucket.bucket_id_ = pending.bucket_id_;
     bucket.identity_ = std::move(pending.bucket_identity_);
     pending.owner_ = nullptr;
+    ShrinkBucketsIfSparse(key_index_);
     return bucket;
 }
 
@@ -2997,7 +3015,7 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
                 }
                 continue;
             }
-            key_index_[key] = bucket_id;
+            key_index_.insert_or_assign(std::string_view(key), bucket_id);
 
             auto layout = RebuildBucketEntryLayout(
                 entry.entry_offset, entry.value_size, alignment_);
@@ -3009,8 +3027,8 @@ tl::expected<void, ErrorCode> ImmutableBucketAllocator::RecoverFromDisk(
             // from it could address a different allocation of the same key in
             // the same slot.
             recovered_replicas_.push_back(RecoveredReplica{
-                key, MakeBucketDescriptor(BucketDataPath(bucket_id), *layout,
-                                          bucket_id, entry.generation)});
+                key,
+                MakeBucketDescriptor(*layout, bucket_id, entry.generation)});
         }
     }
 
