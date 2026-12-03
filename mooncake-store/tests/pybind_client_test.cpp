@@ -1012,7 +1012,9 @@ TEST_F(RealClientDfsPrefetchTest, DuplicateDfsTimeoutKeepsTemporaryBuffersAlive)
         EXPECT_EQ(results, std::vector<int64_t>(
                                2, toInt(ErrorCode::DFS_BATCH_GET_TIMEOUT)));
         EXPECT_GE(reads->load(), 1u);
-        const size_t live_objects = chunk_size == 4096 ? 1 : 2;
+        // Ordinary BatchGet deduplicates the source object before fan-out;
+        // session ranges retain one source view per entry in the active chunk.
+        const size_t live_objects = chunk_size == 8192 ? 2 : 1;
         EXPECT_LE(py_client_->client_buffer_allocator_->storageReport()
                       .totalFreeSpace,
                   free_before - live_objects * sources_[0].size());
@@ -3793,12 +3795,12 @@ TEST_F(RealClientTest, TestPutGetSessionAbnormal) {
 
     // --- Get: session range path rejects unsupported replica types ---
     {
-        const std::string key = "unsupported_local_disk_session";
+        const std::string key = "unsupported_nof_session";
         Replica::Descriptor replica;
-        LocalDiskDescriptor local_disk;
-        local_disk.object_size = kObjectSize;
-        local_disk.transport_endpoint = "unused-test-endpoint";
-        replica.descriptor_variant = std::move(local_disk);
+        // LOCAL_DISK reads are supported; NoF is rejected by range sessions.
+        NoFDescriptor nof{};
+        nof.buffer_descriptor.size_ = kObjectSize;
+        replica.descriptor_variant = std::move(nof);
         replica.status = ReplicaStatus::COMPLETE;
         std::vector<Replica::Descriptor> replicas;
         replicas.push_back(std::move(replica));
@@ -3910,12 +3912,16 @@ TEST_F(RealClientTest, TestPutSessionStartRejectsDfsConfig) {
     ScopedEnvVar dfs_eviction("MOONCAKE_DFS_EVICTION_ENABLED", "0");
     ScopedEnvVar dfs_deferred_free("MOONCAKE_DFS_DEFERRED_FREE_SECONDS", "0");
     ScopedEnvVar dfs_single_tenant("MOONCAKE_DFS_SINGLE_TENANT", "true");
+    // This test only checks rejected reservations, not pinned read arenas.
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES", "0");
 
     char path[] = "/tmp/mooncake_session_dfs_reject_XXXXXX";
     const char* created = mkdtemp(path);
     ASSERT_NE(created, nullptr);
     ssd_path_ = created;
     ScopedEnvVar dfs_root("MOONCAKE_DFS_ROOT_DIR", ssd_path_.c_str());
+    ScopedEnvVar allowed_fs("MOONCAKE_DFS_ALLOWED_FS_TYPES",
+                            ReadDfsFilesystemType(ssd_path_).c_str());
 
     ASSERT_TRUE(master_.Start(InProcMasterConfigBuilder().build()))
         << "Failed to start in-proc master";
