@@ -18,6 +18,10 @@ queued requests; upgrading Mooncake alone does not coalesce the SGLang queue.
 
 The no-recovery allocator regression now checks that old bucket files disappear
 while the root format marker remains unchanged. The marker is not bucket data.
+Session fixtures use an actually unsupported NoF descriptor, explicit temporary
+filesystem policy, and aligned allocation sizes. Restore tests check ordinary
+client-buffer fallback as well as exhaustion of both pools; prefetch budget and
+shared-root lifetime assertions remain strict.
 Validation on a DCU/HIP build does not validate the NVIDIA CUDA 13 H2D path.
 
 ## B300 build and runtime
