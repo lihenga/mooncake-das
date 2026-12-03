@@ -132,11 +132,7 @@ int main(int argc, char *argv[]) {
 
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
-    if (!FLAGS_log_dir.empty()) {
-        // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
-        // a static initializer before main — see glog_compat.h.
-        mooncake::InitGoogleLoggingOnce(argv[0]);
-    }
+    mooncake::InitGoogleLoggingOnce(argv[0]);
     mooncake::LogAllocatorStatus();
     mooncake::InstallAllocatorStatsCollector();
 

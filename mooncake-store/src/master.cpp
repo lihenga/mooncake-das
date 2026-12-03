@@ -1432,10 +1432,10 @@ int main(int argc, char* argv[]) {
     gflags::SetVersionString(mooncake::MOONCAKE_DISPLAY_VERSION);
     gflags::ParseCommandLineFlags(&argc, &argv, true);
 
+    mooncake::InitGoogleLoggingOnce(argv[0]);
     if (!FLAGS_log_dir.empty()) {
         // MC_LOG_DIR may have initialized glog (and set FLAGS_log_dir) from
         // a static initializer before main — see glog_compat.h.
-        mooncake::InitGoogleLoggingOnce(argv[0]);
         // Merge all master logs into a single journal file in --log_dir,
         // reusing glog: every record is already written to its own severity
         // file and all lower ones, so the INFO sink is a complete journal.
