@@ -1530,10 +1530,19 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     // Include corrupt metadata, a metadata-only ID and an orphan data file.
     std::ofstream(tmp.file("bucket_000041.meta")) << "corrupt metadata";
     std::ofstream(tmp.file("bucket_000042.data")) << "orphan data";
+    const auto marker_path = tmp.file(kDfsRootMarkerFileName);
+    std::ifstream marker_before(marker_path);
+    const std::string marker_contents(
+        (std::istreambuf_iterator<char>(marker_before)),
+        std::istreambuf_iterator<char>());
+    ASSERT_FALSE(marker_contents.empty());
     std::vector<std::string> old_files;
     for (const auto& entry : std::filesystem::directory_iterator(tmp.path())) {
-        old_files.push_back(entry.path().string());
+        if (entry.path().filename().string().starts_with("bucket_")) {
+            old_files.push_back(entry.path().string());
+        }
     }
+    ASSERT_FALSE(old_files.empty());
 
     config.bucket_recovery_enabled = false;
     config.max_bucket_count = 2;
@@ -1570,6 +1579,11 @@ TEST(ImmutableBucketAllocatorTest, RecoveryDisabledReclaimsFilesAndUsesFreshBudg
     for (const auto& path : old_files) {
         EXPECT_FALSE(std::filesystem::exists(path)) << path;
     }
+    // Disabling bucket recovery must preserve the DFS root's identity.
+    std::ifstream marker_after(marker_path);
+    EXPECT_EQ(std::string((std::istreambuf_iterator<char>(marker_after)),
+                          std::istreambuf_iterator<char>()),
+              marker_contents);
 
     // A metadata-only ID also reserves its name without loading its payload.
     std::ofstream(tmp.file("bucket_000050.meta")) << "still not metadata";

@@ -1,7 +1,24 @@
 # B300 preparation branch
 
-Branch: `v0.3.14_dev_l4_b300`, based on `v0.3.14_dev_l4` at
-`f855c7e7cb26b2654a265b75d97d96bcecd0a445`.
+Branch: `v0.3.14_dev_l4_b300`, rebased onto `v0.3.14_dev_l4_1209` at
+`5fc03f9b1ea558db4630f93985d9a343299694dc` on 2026-12-03.
+
+## 2026-12-03 integration
+
+The rebase retains all seven B300 patches, including CUDA build/wheel support,
+CUDA 13 batched H2D restores, and the memory-only ranged-session restriction.
+The CUDA implementation is unchanged by the upstream HIP scatter optimizations.
+
+The upstream update includes per-request DFS batch-prefetch arenas and shared-key
+admission recovery, interleaved merged reads, asynchronous/parallel bucket
+eviction, bucket-creation timeouts, DFS root identity recovery, and active-session
+source inspection. These APIs remain compatible with the B300 native ReadPlan
+path. SGLang must explicitly use `batch_get_session_prefetch_batch` to combine
+queued requests; upgrading Mooncake alone does not coalesce the SGLang queue.
+
+The no-recovery allocator regression now checks that old bucket files disappear
+while the root format marker remains unchanged. The marker is not bucket data.
+Validation on a DCU/HIP build does not validate the NVIDIA CUDA 13 H2D path.
 
 ## B300 build and runtime
 
