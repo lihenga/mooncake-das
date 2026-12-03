@@ -16,6 +16,11 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <iomanip>
+#include <mutex>
+#include <unistd.h>
+
 // MOONCAKE_GLOG_HAS_IS_INITIALIZED is defined by FindGLOG.cmake via the
 // glog::glog INTERFACE compile definitions. It is set to 1 only when the
 // detected glog version is >= 0.6.0, where google::IsGoogleLoggingInitialized()
@@ -44,7 +49,64 @@ bool IsGoogleLoggingInitialized();
 }  // namespace google
 #endif
 
+#ifndef MOONCAKE_GLOG_HAS_PREFIX_FORMATTER
+#define MOONCAKE_GLOG_HAS_PREFIX_FORMATTER 0
+#endif
+
 namespace mooncake {
+
+namespace detail {
+
+inline pid_t ProcessIdForLogging() { return ::getpid(); }
+
+#if MOONCAKE_GLOG_HAS_PREFIX_FORMATTER
+inline void FormatLogPrefix(std::ostream& stream,
+                            const google::LogMessage& message, void*) {
+    static constexpr char kSeverity[] = {'I', 'W', 'E', 'F'};
+    const auto severity = std::min<size_t>(message.severity(), 3);
+    const auto& time = message.time();
+    stream << kSeverity[severity] << std::setfill('0') << std::setw(2)
+           << time.month() + 1 << std::setw(2) << time.day() << ' ' << std::setw(2)
+           << time.hour() << ':' << std::setw(2) << time.min() << ':'
+           << std::setw(2) << time.sec() << '.' << std::setw(6) << time.usec()
+           << std::setfill(' ') << ' ' << ProcessIdForLogging() << ' '
+           << message.thread_id() << ' ' << message.basename() << ':'
+           << message.line() << "] ";
+}
+#else
+inline void FormatLogPrefix(std::ostream& stream,
+                            const google::LogMessageInfo& message, void*) {
+    static constexpr char kSeverity[] = {'I', 'W', 'E', 'F'};
+    const auto severity = static_cast<size_t>(message.severity[0] == 'I'
+                                                  ? 0
+                                                  : message.severity[0] == 'W'
+                                                        ? 1
+                                                        : message.severity[0] == 'E'
+                                                              ? 2
+                                                              : 3);
+    stream << kSeverity[severity] << std::setfill('0') << std::setw(2)
+           << message.time.month() + 1 << std::setw(2) << message.time.day()
+           << ' ' << std::setw(2) << message.time.hour() << ':' << std::setw(2)
+           << message.time.min() << ':' << std::setw(2)
+           << message.time.sec() << '.' << std::setw(6)
+           << message.time.usec() << std::setfill(' ') << ' '
+           << ProcessIdForLogging() << ' ' << message.thread_id << ' '
+           << message.filename << ':' << message.line_number << "] ";
+}
+#endif
+
+}  // namespace detail
+
+// Installs the standard Mooncake prefix with PID before the thread ID.
+inline void InstallProcessIdLogPrefix() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+#if MOONCAKE_GLOG_HAS_PREFIX_FORMATTER
+        google::InstallPrefixFormatter(&detail::FormatLogPrefix);
+#endif
+        (void)detail::ProcessIdForLogging();
+    });
+}
 
 // Initializes glog unless it has already been initialized — glog >= 0.6.0
 // CHECK-fails with "You called InitGoogleLogging() twice!" otherwise. Two
@@ -61,8 +123,13 @@ inline void InitGoogleLoggingOnce(const char* name) {
     using google::glog_internal_namespace_::IsGoogleLoggingInitialized;
 #endif
     if (!IsGoogleLoggingInitialized()) {
+#if MOONCAKE_GLOG_HAS_PREFIX_FORMATTER
         google::InitGoogleLogging(name);
+#else
+        google::InitGoogleLogging(name, &detail::FormatLogPrefix);
+#endif
     }
+    InstallProcessIdLogPrefix();
 }
 
 }  // namespace mooncake

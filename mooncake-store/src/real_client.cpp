@@ -1702,6 +1702,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const auto distributed_config = DistributedStorageConfig::FromEnvironment();
     const bool enable_kvcs = distributed_config.UsesKvcs();
     if (enable_ssd_offload || enable_kvcs) {
+        if (enable_kvcs) {
+            LOG(INFO) << "Starting DFS with distributed storage config={"
+                      << distributed_config.FormatStr() << "}";
+        }
         auto file_storage_config = FileStorageConfig::FromEnvironment();
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =

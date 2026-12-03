@@ -957,6 +957,11 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         dfs_retry_needed_.store(false, std::memory_order_release);
         return DfsInitResult::kDisabled;
     }
+    static std::once_flag dfs_config_log_once;
+    std::call_once(dfs_config_log_once, [&dfs_config] {
+        LOG(INFO) << "Starting DFS with distributed storage config={"
+                  << dfs_config.FormatStr() << "}";
+    });
 
     if (enable_oplog_ && !dfs_config.UsesKvcs()) {
         LOG(ERROR) << "DFS cannot be enabled with oplog recovery until DFS "
@@ -1023,8 +1028,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
                 LOG(WARNING) << "KVCS SDK is unavailable; capacity refresh "
                                 "is disabled";
                 LOG(INFO) << "KVCS distributed object storage initialized "
-                             "without DFS extent allocator, config={"
-                          << dfs_config.FormatStr() << "}";
+                             "without DFS extent allocator";
                 return DfsInitResult::kInitialized;
             }
             LOG(ERROR) << "Failed to create KVCS capacity provider: "
@@ -1040,8 +1044,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         dfs_kvcs_eviction_low_watermark_ = dfs_config.eviction_low_watermark;
         InitKvcsDfsEviction();
         LOG(INFO) << "KVCS distributed object storage initialized without "
-                     "DFS extent allocator, config={"
-                  << dfs_config.FormatStr() << "}";
+                     "DFS extent allocator";
         return DfsInitResult::kInitialized;
     }
 
@@ -1072,9 +1075,8 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
         static DfsLogLimiter init_log_limiter;
         if (auto suppressed = init_log_limiter.ShouldLog()) {
             LOG(ERROR) << "Failed to initialize DFS allocator, error="
-                       << init_result.error() << ", config={"
-                       << dfs_config.FormatStr()
-                       << "}, suppressed=" << *suppressed;
+                       << init_result.error() << ", suppressed="
+                       << *suppressed;
         }
         enable_dfs_ = false;
         const bool permanent =
@@ -1116,8 +1118,7 @@ MasterService::DfsInitResult MasterService::InitDfsAllocatorFromEnvironment(
     dfs_retry_needed_.store(false, std::memory_order_release);
 
     LOG(INFO) << "DFS allocator initialized, type="
-              << ToString(dfs_config.allocator_type) << ", config={"
-              << dfs_config.FormatStr() << "}";
+              << ToString(dfs_config.allocator_type);
     RefreshDfsMetrics();
     return DfsInitResult::kInitialized;
 }

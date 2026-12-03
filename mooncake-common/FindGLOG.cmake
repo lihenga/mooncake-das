@@ -44,7 +44,7 @@ endif()
 # The version comes from CONFIG (glog_VERSION) or pkg-config (PC_GLOG_VERSION)
 # above. A missing version is treated as "old".
 
-# Only enable the newer API when we can positively confirm glog >= 0.6.0. When
+# Only enable the newer APIs when we can positively confirm glog >= 0.6.0. When
 # the version cannot be determined we conservatively assume it is too old and
 # use the internal-symbol fallback declared in config.cpp. Note: on every glog
 # version, an *unconditional* duplicate InitGoogleLogging() trips a CHECK and
@@ -64,6 +64,13 @@ if(TARGET glog::glog)
     message(STATUS "glog version "
                    "'${GLOG_DETECTED_VERSION}' (< 0.6.0 or unknown): "
                    "IsGoogleLoggingInitialized() unavailable")
+  endif()
+  if(GLOG_DETECTED_VERSION AND NOT GLOG_DETECTED_VERSION VERSION_LESS "0.7.0")
+    target_compile_definitions(glog::glog
+                               INTERFACE MOONCAKE_GLOG_HAS_PREFIX_FORMATTER=1)
+  else()
+    target_compile_definitions(glog::glog
+                               INTERFACE MOONCAKE_GLOG_HAS_PREFIX_FORMATTER=0)
   endif()
 endif()
 
