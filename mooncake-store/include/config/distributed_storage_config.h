@@ -21,7 +21,10 @@ struct DistributedStorageConfig {
     // PutStart allocations because they use BatchAllocate internally. Zero
     // preserves the existing per-key allocation behavior. Padding before the
     // boundary is reserved space, so nonzero values can reduce usable capacity
-    // by up to one boundary per bucket segment.
+    // by up to one boundary per bucket segment. POSIX clients also use this
+    // boundary when cutting capped batch-write runs; zero disables those cuts
+    // but retains the 4 MiB write-run cap. Set the same value on master and
+    // clients to get matching placement and write boundaries.
     uint64_t bucket_batch_alignment = 512 * 1024;
     bool single_tenant = true;
     bool eviction_enabled = true;
