@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cassert>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@
 #include "metadata/lease_eviction_index.h"
 #include "metadata/namespace_policy.h"
 #include "metadata/object_route.h"
+#include "object_metadata.h"
 #include "tenant_id.h"
 #include "types.h"
 
@@ -36,27 +38,52 @@ namespace metadata {
 
 class Namespace final : private route::RouteObserver {
    public:
+    // PoC: the persist callback type (owner injects it to serialize
+    // ObjectMetadata and write it to the backing store on write release).
+    using PersistCallback =
+        std::function<void(std::string_view key, const ObjectMetadata& metadata)>;
+
     // `policy`, when set, outlives the namespace; `attachment` is what it hung
     // on this namespace when it was created. Without an `eviction_index` the
     // namespace ranks its objects by lease (LeaseEvictionIndex).
+    //
+    // PoC: `backing`, `cache_config`, and `lift_decoder` are threaded into the
+    // route so it can lift/persist/erase against rocksdb transparently. When
+    // `backing` is null the route is pure in-memory (shipped behavior).
     explicit Namespace(TenantId id = {}, NamespacePolicy* policy = nullptr,
                        std::unique_ptr<PolicyAttachment> attachment = nullptr,
-                       std::unique_ptr<EvictionIndex> eviction_index = nullptr)
+                       std::unique_ptr<EvictionIndex> eviction_index = nullptr,
+                       route::MetadataBackingStore* backing = nullptr,
+                       MetadataCacheConfig cache_config = {},
+                       route::ObjectRoute::LiftDecoder lift_decoder = nullptr)
         // The route is built first, so it reads the index before it moves.
         : objects(this, eviction_index != nullptr &&
-                            eviction_index->observes_reads()),
+                            eviction_index->observes_reads(),
+                  backing, id.value(), std::move(cache_config)),
           id_(std::move(id)),
           policy_(policy),
           attachment_(std::move(attachment)),
+          backing_(backing),
           eviction_index_(eviction_index != nullptr
                               ? std::move(eviction_index)
-                              : std::make_unique<LeaseEvictionIndex>()) {}
+                              : std::make_unique<LeaseEvictionIndex>()) {
+        if (backing != nullptr) {
+            objects.set_lift_decoder(std::move(lift_decoder));
+        }
+    }
     Namespace(const Namespace&) = delete;
     Namespace& operator=(const Namespace&) = delete;
 
     route::ObjectRoute objects;
 
     const TenantId& id() const { return id_; }
+
+    // PoC: inject the persist callback (serializes ObjectMetadata to the
+    // backing store on write release). Called by MasterService after building
+    // the namespace when a backing store is configured.
+    void set_persist_callback(PersistCallback cb) {
+        persist_callback_ = std::move(cb);
+    }
 
     // The policy's say on the object `guard` holds taking `bytes` more memory,
     // asked before the memory is allocated; zero bytes asks only whether the
@@ -125,6 +152,14 @@ class Namespace final : private route::RouteObserver {
         if (policy_ != nullptr) {
             policy_->OnWriteRelease(Context(guard));
         }
+        // PoC: persist the current publication to the backing store (insert or
+        // overwrite). Teardown is handled in ObjectRoute::TearDownLocked, which
+        // runs before this release and leaves has_object()==false, so an erase
+        // is not re-persisted here. The persist_callback (injected by
+        // MasterService) serializes ObjectMetadata to the MetadataPayload bytes.
+        if (backing_ != nullptr && persist_callback_ && guard.has_object()) {
+            persist_callback_(guard.key(), guard.metadata());
+        }
         // A key with no object may be dropped once this guard lets go, or
         // published again, so whatever is kept on it must be back to its
         // initial value by now.
@@ -180,6 +215,12 @@ class Namespace final : private route::RouteObserver {
     const TenantId id_;
     NamespacePolicy* const policy_;
     const std::unique_ptr<PolicyAttachment> attachment_;
+
+    // PoC: the durable backing store and the serializer that turns an
+    // ObjectMetadata into the payload bytes backing_->Put expects. Injected by
+    // MasterService when the metadata cache is enabled; null otherwise.
+    route::MetadataBackingStore* backing_ = nullptr;
+    PersistCallback persist_callback_;
 
     // The keys with work in flight, and the keys eviction may visit.
     // Declared after the route so they are destroyed first: the route's slots

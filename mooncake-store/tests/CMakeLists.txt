@@ -256,6 +256,13 @@ add_store_test(tenant_quota_policy_test tenant_quota_policy_test.cpp)
 add_store_test(tenant_id_test tenant_id_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
 add_store_test(object_route_test object_route_test.cpp)
+# PoC: rocksdb-backed metadata cache backing-store tests. Gated by
+# STORE_USE_ROCKSDB so a build without rocksdb skips them.
+if(STORE_USE_ROCKSDB)
+  add_store_test(metadata_backing_test metadata_backing_test.cpp)
+  target_compile_definitions(metadata_backing_test
+                             PRIVATE MOONCAKE_ROCKSDB_METADATA_CACHE=1)
+endif()
 add_store_test(heap_optional_test heap_optional_test.cpp)
 add_store_test(dynamic_replication_controller_test
                dynamic_replication_controller_test.cpp)

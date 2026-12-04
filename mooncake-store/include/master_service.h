@@ -49,6 +49,8 @@
 #include "metadata/namespace_table.h"
 #include "metadata/object_route.h"
 #include "metadata/object_state.h"
+#include "metadata/backing_store.h"
+#include "metadata/metadata_cache_config.h"
 #include "promotion_candidate_tracker.h"
 #include "rpc_types.h"
 #include "replica.h"
@@ -1349,10 +1351,20 @@ class MasterService {
     // One namespace per tenant id written to, each owning that tenant's object
     // route; a namespace stays put once created (see NamespaceTable).
     metadata::NamespaceTable namespaces_{[this](const TenantId& tenant_id) {
-        return std::make_unique<metadata::Namespace>(
+        auto ns = std::make_unique<metadata::Namespace>(
             tenant_id, policy_,
             policy_ == nullptr ? nullptr
-                               : policy_->OnNamespaceCreated(tenant_id));
+                               : policy_->OnNamespaceCreated(tenant_id),
+            nullptr /*eviction_index: factory below attaches it*/, metadata_backing_.get(),
+            metadata_cache_config_, MakeLiftDecoder());
+        // The default Namespace builds a LeaseEvictionIndex when none is passed.
+        // If a policy attachment carries an eviction index, re-create here is
+        // not needed because the factory above passed nullptr; the shipped
+        // behavior (default LeaseEvictionIndex) is preserved.
+        if (metadata_backing_ != nullptr) {
+            ns->set_persist_callback(MakePersistCallback());
+        }
+        return ns;
     }};
     MasterStoreBackend weight_backend_{*this};
     tl::expected<void, ErrorCode> RemoveObject(const std::string& key,
@@ -2554,6 +2566,20 @@ class MasterService {
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) const;
+
+    // --- PoC: rocksdb-backed metadata cache ----------------------------------
+    // Optional durable backing for ObjectRoute. When non-null, every namespace's
+    // route lifts/persists/erases against this store transparently. Owned by
+    // MasterService; outlives namespaces_ (declared after it is destroyed).
+    std::shared_ptr<route::MetadataBackingStore> metadata_backing_;
+    MetadataCacheConfig metadata_cache_config_;
+    // Builds the lift decoder injected into each Namespace's route: deserializes
+    // a MetadataPayload and reconstructs ObjectMetadata + Replica objects in the
+    // slot. Returns a null decoder when no backing is configured.
+    route::ObjectRoute::LiftDecoder MakeLiftDecoder();
+    // Builds the persist callback injected into each Namespace: serializes the
+    // ObjectMetadata to MetadataPayload and writes it to the backing store.
+    metadata::Namespace::PersistCallback MakePersistCallback();
     ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
                                          bool require_fenced_writer);
     tl::expected<uint64_t, ErrorCode> AppendOpLogVisibleBeforeDurable(

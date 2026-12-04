@@ -33,6 +33,7 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     config/dfs_enablement_config.cpp
     config/ha_cluster_namespace_config.cpp
     config/master_metadata_config.cpp
+    config/metadata_cache_config.cpp
     config/local_file_snapshot_config.cpp
     config/metrics_bootstrap_config_loader.cpp
     config/redis_connection_config.cpp
@@ -107,6 +108,18 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     metadata_store.cpp
     standby_state_machine.cpp
     ha_metric_manager.cpp)
+
+# rocksdb-backed metadata cache (PoC). The backing-store sources compile
+# unconditionally; the rocksdb implementation is gated by STORE_USE_ROCKSDB.
+set(MOONCAKE_STORE_METADATA_CACHE_SOURCES
+    metadata/rocksdb_metadata_backing.cpp)
+
+if(NOT STORE_USE_ROCKSDB)
+  # Without rocksdb the backing implementation is excluded; ObjectRoute falls
+  # back to a NullMetadataBackingStore at runtime. A stub TU keeps the source
+  # list non-empty for the OBJECT library below.
+  set(MOONCAKE_STORE_METADATA_CACHE_SOURCES "")
+endif()
 
 set(MOONCAKE_STORE_CLIENT_SOURCES
     common/client_buffer_allocation.cpp
@@ -587,12 +600,18 @@ endif()
 
 # Sources used by mooncake_master and the complete mooncake_store library.
 add_library(mooncake_store_master_objects OBJECT
-            ${MOONCAKE_STORE_MASTER_SOURCES})
+            ${MOONCAKE_STORE_MASTER_SOURCES}
+            ${MOONCAKE_STORE_METADATA_CACHE_SOURCES})
 set_target_properties(mooncake_store_master_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(
   mooncake_store_master_objects PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
                                         ${CMAKE_CURRENT_SOURCE_DIR})
+if(STORE_USE_ROCKSDB)
+  target_compile_definitions(mooncake_store_master_objects
+                             PRIVATE MOONCAKE_ROCKSDB_METADATA_CACHE=1)
+  target_link_libraries(mooncake_store_master_objects PRIVATE ${MOONCAKE_ROCKSDB_TARGET})
+endif()
 target_link_libraries(
   mooncake_store_master_objects
   PRIVATE mooncake_store_shared_objects
@@ -731,6 +750,9 @@ if(USE_NOF)
   # SPDK-backed initiator.
   target_link_libraries(mooncake_store_master PRIVATE mooncake_nof_spdk)
 endif()
+if(STORE_USE_ROCKSDB)
+  target_link_libraries(mooncake_store_master PRIVATE ${MOONCAKE_ROCKSDB_TARGET})
+endif()
 
 # Complete public Store library.
 add_library(
@@ -758,6 +780,9 @@ if(USE_NOF)
   # SPDK/DPDK stay confined to mooncake_nof_spdk (PRIVATE) instead of
   # propagating to every mooncake_store consumer.
   target_link_libraries(mooncake_store PRIVATE mooncake_nof_spdk)
+endif()
+if(STORE_USE_ROCKSDB)
+  target_link_libraries(mooncake_store PRIVATE ${MOONCAKE_ROCKSDB_TARGET})
 endif()
 if(MOONCAKE_KVCS_SDK_FOUND)
   target_link_libraries(mooncake_store PRIVATE PkgConfig::KVCS)

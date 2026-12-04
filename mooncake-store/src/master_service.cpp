@@ -62,6 +62,7 @@
 #include "kv_event/kv_event_config.h"
 #include "ha_metric_manager.h"
 #include "metadata_store.h"
+#include "metadata/rocksdb_metadata_backing.h"
 #include "eviction/evictor.h"
 #include "eviction/offloading_reclaimer.h"
 #include "eviction/report_observers.h"
@@ -656,6 +657,39 @@ MasterService::MasterService(const MasterServiceConfig& config)
             config.tenant_quota_connector_type,
             config.tenant_quota_connector_uri, cluster_id_);
         policy_ = tenant_quota_policy_.get();
+    }
+
+    // PoC: open the optional rocksdb-backed metadata cache. Done in the ctor
+    // body (after the member is default-constructed) so namespaces_' lazy
+    // factory — which reads metadata_backing_ on first write — sees it set.
+    metadata_cache_config_ = MetadataCacheConfig::FromEnvironment();
+    if (metadata_cache_config_.enabled) {
+        if (metadata_cache_config_.rocksdb_path.empty()) {
+            metadata_cache_config_.rocksdb_path =
+                (config.root_fs_dir.empty()
+                     ? std::string("/tmp/mooncake-metadata-cache")
+                     : config.root_fs_dir) +
+                "/metadata-cache";
+        }
+#if MOONCAKE_ROCKSDB_METADATA_CACHE
+        auto backing = route::RocksdbMetadataBackingStore::Open(
+            metadata_cache_config_);
+        if (backing != nullptr) {
+            metadata_backing_ = std::move(backing);
+            LOG(INFO) << "Metadata cache: enabled, rocksdb at "
+                      << metadata_cache_config_.rocksdb_path
+                      << " budget=" << metadata_cache_config_.memory_budget_bytes;
+        } else {
+            LOG(WARNING) << "Metadata cache: enabled but rocksdb open failed; "
+                         << "running without a backing store";
+            metadata_cache_config_.enabled = false;
+        }
+#else
+        LOG(WARNING) << "Metadata cache: enabled in config but built without "
+                     << "rocksdb (STORE_USE_ROCKSDB=OFF); running without a "
+                     << "backing store";
+        metadata_cache_config_.enabled = false;
+#endif
     }
 
     // Validate offload tuning knobs here (not only via gflags validator),
@@ -3219,6 +3253,36 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
     const metadata::Namespace* ns =
         namespaces_.Lookup(ResolveRequestTenantId(tenant_id));
     if (ns == nullptr) {
+        return all_keys;
+    }
+    // PoC: when a backing store is configured, rocksdb holds the FULL key set
+    // and the in-memory stripes hold only a bounded subset. A cursor over the
+    // stripes would miss evicted keys, so scan the backing store for full
+    // coverage. The payload is decoded only to check readable replicas and to
+    // recover the user_key (which equals the rocksdb key when the payload's
+    // user_key is empty). Without a backing, fall back to the resident cursor.
+    if (ns->objects.has_backing()) {
+        const std::string tenant = ResolveRequestTenantId(tenant_id).value();
+        ns->objects.backing()->ScanTenant(
+            tenant, [&](std::string_view key, std::string_view payload) {
+                MetadataPayload meta;
+                const std::string payload_str(payload);
+                if (struct_pack::deserialize_to(meta, payload_str) ==
+                    struct_pack::errc::ok) {
+                    bool readable = false;
+                    for (const auto& desc : meta.replicas) {
+                        if (desc.status == ReplicaStatus::COMPLETE ||
+                            desc.status == ReplicaStatus::PROCESSING) {
+                            readable = true;
+                            break;
+                        }
+                    }
+                    if (readable) {
+                        all_keys.emplace_back(key);
+                    }
+                }
+                return true;
+            });
         return all_keys;
     }
     for (auto object : ns->objects.ReadCursor()) {
@@ -11992,6 +12056,97 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     payload.residency_affinity_id = metadata.residency_affinity_id;
     auto result = struct_pack::serialize(payload);
     return std::string(result.begin(), result.end());
+}
+
+// --- PoC: rocksdb-backed metadata cache wiring -----------------------------
+// The lift decoder reconstructs an ObjectMetadata in a KeySlot from the
+// struct_pack-serialized MetadataPayload. Replica objects are rebuilt from the
+// payload's Replica::Descriptor list the same way the standby restore path does
+// (master_service.cpp ~3626). Returns the charged byte cost (0 on failure).
+route::ObjectRoute::LiftDecoder MasterService::MakeLiftDecoder() {
+    return [this](std::string_view payload,
+                  route::KeySlot& slot) -> size_t {
+        MetadataPayload meta;
+        const std::string payload_str(payload);
+        const auto ec = struct_pack::deserialize_to(meta, payload_str);
+        if (ec != struct_pack::errc::ok) {
+            LOG(WARNING) << "Metadata cache lift: deserialize failed";
+            return 0;
+        }
+        // Rebuild std::vector<Replica> from the payload's descriptors. Memory
+        // replicas need a buffer allocator; for the PoC a DummyBufferAllocator
+        // suffices for read-only lifted objects (the descriptor already carries
+        // the transport endpoint). Disk/DFS replicas construct directly.
+        std::vector<Replica> replicas;
+        replicas.reserve(meta.replicas.size());
+        for (const auto& desc : meta.replicas) {
+            if (desc.is_memory_replica()) {
+                const auto& buf = desc.get_memory_descriptor().buffer_descriptor;
+                auto alloc = std::make_shared<DummyBufferAllocator>(
+                    buf.transport_endpoint_, buf.transport_endpoint_);
+                replicas.push_back(Replica(
+                    desc.id, std::make_unique<AllocatedBuffer>(alloc, buf),
+                    desc.status));
+            } else if (desc.is_nof_replica()) {
+                const auto& buf = desc.get_nof_descriptor().buffer_descriptor;
+                auto alloc = std::make_shared<DummyBufferAllocator>(
+                    buf.transport_endpoint_, buf.transport_endpoint_);
+                replicas.push_back(Replica(
+                    desc.id, std::make_unique<AllocatedBuffer>(alloc, buf),
+                    desc.status, ReplicaType::NOF_SSD));
+            } else if (desc.is_disk_replica()) {
+                const auto& d = desc.get_disk_descriptor();
+                replicas.push_back(
+                    Replica(desc.id, d.file_path, d.object_size, desc.status));
+            } else if (desc.is_local_disk_replica()) {
+                const auto& d = desc.get_local_disk_descriptor();
+                replicas.push_back(Replica(desc.id, d.client_id, d.object_size,
+                                           d.transport_endpoint, desc.status));
+            } else if (desc.is_dfs_replica()) {
+                replicas.push_back(
+                    Replica(desc.id, desc.get_dfs_descriptor(), desc.status));
+            } else {
+                LOG(WARNING) << "Metadata cache lift: unknown replica type for "
+                             << slot.key();
+            }
+        }
+        const auto now = std::chrono::system_clock::now();
+        // Emplace the record in-place, mirroring PublishLocked's construction.
+        // Record(generation, ObjectMetadata-ctor-args...); ObjectMetadata takes
+        // (client_id, put_start_time, value_length, replicas, ...).
+        slot.EmplaceRecord(0 /*generation set by PublishLiftedLocked*/,
+                           meta.client_id, now, meta.size, std::move(replicas),
+                           std::nullopt, meta.hard_pinned.value_or(false),
+                           meta.data_type.value_or(ObjectDataType::UNKNOWN),
+                           meta.group_id.value_or(""), TenantId(),
+                           std::string(slot.key()),
+                           meta.residency_affinity_id.value_or(""));
+        ObjectMetadata& metadata = slot.RecordMetadata();
+        metadata.session_id = meta.session_id.value_or("");
+        if (meta.object_checksum.has_value()) {
+            metadata.MutablePart(0).SetChecksum(*meta.object_checksum);
+        }
+        // Charge an approximate byte cost for occupancy accounting.
+        size_t bytes = 256 + metadata.user_key.size() + metadata.group_id.size();
+        for (const auto& r : metadata.GetAllReplicas()) bytes += 64;
+        return bytes;
+    };
+}
+
+// The persist callback serializes an ObjectMetadata to MetadataPayload and
+// writes it to the backing store. Captures `this` to reach metadata_backing_.
+metadata::Namespace::PersistCallback MasterService::MakePersistCallback() {
+    return [this](std::string_view key, const ObjectMetadata& metadata) {
+        if (metadata_backing_ == nullptr) return;
+        const std::string payload = SerializeMetadataForOpLog(metadata);
+        // The tenant id is metadata.tenant_id for a multi-tenant master; fall
+        // back to the default tenant string when unset.
+        const std::string tenant =
+            metadata.tenant_id.IsDefault()
+                ? std::string(TenantId::kDefaultValue)
+                : metadata.tenant_id.value();
+        metadata_backing_->Put(tenant, key, payload);
+    };
 }
 
 ErrorCode MasterService::InitializeBatchOpLogWriter(

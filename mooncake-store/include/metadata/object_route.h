@@ -45,6 +45,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,8 +62,10 @@
 
 #include "common/shrink_buckets.h"
 #include "common/transparent_string_hash.h"
+#include "metadata/backing_store.h"
 #include "metadata/group_index.h"
 #include "metadata/object_state.h"
+#include "metadata/metadata_cache_config.h"
 #include "mutex.h"
 #include "object_metadata.h"
 
@@ -126,6 +129,31 @@ class KeySlot {
 
     const std::string& key() const noexcept { return *key_; }
 
+    // One publication. The metadata is built in place, since it can be
+    // neither copied nor moved. (Public so the injected lift decoder can name
+    // the type.)
+    struct Record {
+        template <typename... Args>
+        explicit Record(Generation generation, Args&&... metadata_args)
+            : generation(generation),
+              metadata(std::forward<Args>(metadata_args)...) {}
+
+        Generation generation;
+        ObjectMetadata metadata;
+        ObjectState state;
+    };
+
+    // PoC: emplace a Record (used by the injected lift decoder). Forwards to
+    // record_.emplace(generation, metadata_args...). Returns the Record&.
+    template <typename... Args>
+    Record& EmplaceRecord(Generation generation, Args&&... metadata_args) {
+        record_.emplace(generation, std::forward<Args>(metadata_args)...);
+        return *record_;
+    }
+    // PoC: access the emplaced record's metadata (for the lift decoder to set
+    // non-constructor fields after emplace).
+    ObjectMetadata& RecordMetadata() { return record_->metadata; }
+
    private:
     friend class ObjectRoute;
     friend class SlotHandle;
@@ -142,19 +170,6 @@ class KeySlot {
     // whatever it still holds when it is cleared or destroyed.
     using ListHook = boost::intrusive::list_member_hook<
         boost::intrusive::link_mode<boost::intrusive::safe_link>>;
-
-    // One publication. The metadata is built in place, since it can be
-    // neither copied nor moved.
-    struct Record {
-        template <typename... Args>
-        explicit Record(Generation generation, Args&&... metadata_args)
-            : generation(generation),
-              metadata(std::forward<Args>(metadata_args)...) {}
-
-        Generation generation;
-        ObjectMetadata metadata;
-        ObjectState state;
-    };
 
     // The key the map files this slot under, in the same node.
     const std::string* key_ = nullptr;
@@ -384,10 +399,24 @@ class ObjectRoute {
 
     // `observer`, when set, outlives the route; it hears of read releases
     // only when `report_reads` is set.
+    //
+    // `backing`, when non-null, makes the route a transparently-backed cache:
+    // reads lift from the backing store on a stripe-map miss, the owner
+    // persists on write release (see Namespace::OnWriteRelease), and teardown
+    // erases from the backing. `tenant_id` keys the backing store. When
+    // `backing` is null the route is pure in-memory — the shipped behavior.
+    // `cache_config` bounds resident memory; when its watermarks are zero no
+    // eviction runs.
     explicit ObjectRoute(RouteObserver* observer = nullptr,
-                         bool report_reads = false)
+                         bool report_reads = false,
+                         MetadataBackingStore* backing = nullptr,
+                         std::string tenant_id = {},
+                         MetadataCacheConfig cache_config = {})
         : observer_(observer),
-          report_reads_(observer != nullptr && report_reads) {}
+          report_reads_(observer != nullptr && report_reads),
+          backing_(backing),
+          tenant_id_(std::move(tenant_id)),
+          cache_config_(std::move(cache_config)) {}
     ObjectRoute(const ObjectRoute&) = delete;
     ObjectRoute& operator=(const ObjectRoute&) = delete;
 
@@ -428,10 +457,33 @@ class ObjectRoute {
         return object_count_.load(std::memory_order_relaxed);
     }
 
+    // The FULL-set object count, including entries evicted to the backing
+    // store. When no backing is configured this equals ObjectCount(). Used by
+    // callers that need the durable total rather than the resident subset.
+    [[nodiscard]] size_t ObjectCountTotal() const {
+        if (backing_ == nullptr) {
+            return object_count_.load(std::memory_order_relaxed);
+        }
+        return backing_->Count(tenant_id_);
+    }
+
     // True when the route holds no object and no group membership.
     [[nodiscard]] bool Empty() const {
         return ObjectCount() == 0 && groups_.Empty();
     }
+
+    // Accessors for the owner (Namespace) and MasterService to wire the
+    // backing-store persist hook and full-set scans.
+    [[nodiscard]] MetadataBackingStore* backing() const { return backing_; }
+    [[nodiscard]] bool has_backing() const { return backing_ != nullptr; }
+    [[nodiscard]] const std::string& tenant_id() const { return tenant_id_; }
+
+    // PoC: the lift decoder (deserializes a payload into a KeySlot's record)
+    // is injected by the owner (MasterService) so the route need not know how
+    // to rebuild Replica objects. Set before the route serves any read.
+    using LiftDecoder =
+        std::function<size_t(std::string_view payload, KeySlot& slot)>;
+    void set_lift_decoder(LiftDecoder d) { lift_decoder_ = std::move(d); }
 
     template <LockMode kMode>
     class Cursor;
@@ -509,15 +561,64 @@ class ObjectRoute {
 
     RouteObserver* const observer_;
     const bool report_reads_;
-    std::atomic<Generation> next_generation_{1};
-    std::atomic<size_t> object_count_{0};
+    // mutable: a read (const) may lift a key from the backing store, which
+    // publishes into the stripes and so bumps the generation/counter/group
+    // index. The logical state of "what keys are resident" changes under a
+    // const read; the object identities do not.
+    mutable std::atomic<Generation> next_generation_{1};
+    mutable std::atomic<size_t> object_count_{0};
     // How many cursors are open on the route, counted in debug builds only
     // so that the destructor can catch one. It exists in every build, so the
     // route's layout does not depend on NDEBUG.
     mutable std::atomic<uint32_t> live_cursors_{0};
     mutable std::array<Stripe, kStripeCount> stripes_;
-    // Group membership and the one shared Lease per group.
-    GroupIndex groups_;
+    // Group membership and the one shared Lease per group. mutable: a const
+    // read that lifts a grouped key re-establishes membership.
+    mutable GroupIndex groups_;
+
+    // --- PoC rocksdb-backed metadata cache ----------------------------------
+    // When backing_ is non-null the route is a transparent cache over rocksdb:
+    // FindSlot lifts on miss, TearDownLocked erases, and the owner persists on
+    // write release. resident_bytes_/resident_entries_ bound the in-memory
+    // subset; MaybeEvict drives them back under the low watermark by dropping
+    // records (the rocksdb copy stays). See metadata-cache-poc-design.md.
+    MetadataBackingStore* backing_ = nullptr;
+    std::string tenant_id_;
+    MetadataCacheConfig cache_config_;
+    // mutable: the cache is read-through (Read is const), but lifting mutates
+    // the resident subset. Atomics are inherently const-safe.
+    mutable std::atomic<size_t> resident_bytes_{0};
+    mutable std::atomic<size_t> resident_entries_{0};
+
+    // The injected lift decoder (set via set_lift_decoder).
+    LiftDecoder lift_decoder_;
+
+    // Lift `key`'s payload from the backing store and publish it into a slot,
+    // returning a handle on the slot (empty if absent on disk). Called by
+    // FindSlot on a stripe-map miss. The rocksdb Get is done outside the stripe
+    // lock; the fill takes the exclusive stripe lock and rechecks.
+    [[nodiscard]] SlotHandle LiftFromBacking(std::string_view key) const;
+
+    // Wraps the injected lift_decoder_: calls it to emplace the record, then
+    // wires group membership + lease and bumps counters (mirrors PublishLocked
+    // but does NOT call backing_->Put). Returns the charged bytes, 0 on failure.
+    size_t PublishLiftedLocked(KeySlot& slot, std::string_view payload) const;
+
+    // Drop a slot's record without erasing the backing copy (eviction path).
+    // Clears group membership and the record, decrements resident/object
+    // counters. Only callable on a slot whose handle refcount is 1 (no
+    // outstanding guard). const because it runs from the const MaybeEvict path.
+    void TearDownResidentOnlyLocked(KeySlot& slot) const;
+
+    // Account a resident entry (after publish/lift) or credit one (after
+    // teardown/evict). Cheap atomic updates.
+    void AccountResident(const KeySlot& slot) const;
+    void AccountFreed(const KeySlot& slot) const;
+
+    // After a publish/lift, if resident memory exceeds a high watermark, drop
+    // LRU-tail records (memory-only teardown) until under the low watermark.
+    // No-op when no budget is configured. Bounded by max_evict_per_sweep.
+    void MaybeEvict() const;
 };
 
 // --- Guard ------------------------------------------------------------------
@@ -761,10 +862,19 @@ inline ObjectRoute::~ObjectRoute() {
 inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
     AssertNotInCursor();
     Stripe& stripe = StripeOf(key);
-    std::shared_lock<std::shared_mutex> lock(stripe.lock);
-    const auto it = stripe.slots.find(key);
-    return it == stripe.slots.end() ? SlotHandle()
-                                    : SlotHandle(stripe, it->second);
+    {
+        std::shared_lock<std::shared_mutex> lock(stripe.lock);
+        const auto it = stripe.slots.find(key);
+        if (it != stripe.slots.end()) {
+            return SlotHandle(stripe, it->second);
+        }
+    }
+    // Stripe-map miss. With no backing, a miss means absent (shipped behavior).
+    if (backing_ == nullptr) {
+        return SlotHandle();
+    }
+    // PoC: lift the key from the backing store (rocksdb) into a fresh slot.
+    return LiftFromBacking(key);
 }
 
 inline SlotHandle ObjectRoute::FindOrCreateSlot(std::string_view key) {
@@ -820,6 +930,11 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         metadata.lease_ = std::move(lease);
     }
     object_count_.fetch_add(1, std::memory_order_relaxed);
+    // PoC: charge resident occupancy for the new publication. MaybeEvict is
+    // invoked by the caller's write-release path (Namespace::OnWriteRelease),
+    // not here (PublishLocked runs under the slot lock, before the guard is
+    // handed out, so evicting now could drop the object being published).
+    AccountResident(slot);
     return generation;
 }
 
@@ -828,9 +943,171 @@ inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());
     }
+    // PoC: erase the durable copy too. The guard release that follows this
+    // teardown sees has_object()==false, so OnWriteRelease's persist is skipped.
+    if (backing_ != nullptr) {
+        backing_->Erase(tenant_id_, slot.key());
+    }
+    AccountFreed(slot);
     slot.record_.reset();
     slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
     object_count_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// --- PoC backing-store helpers ---------------------------------------------
+
+inline SlotHandle ObjectRoute::LiftFromBacking(std::string_view key) const {
+    // Read from the backing store WITHOUT holding the stripe lock, so a slow
+    // disk does not stall the stripe.
+    auto payload = backing_->Get(tenant_id_, key);
+    if (!payload.has_value()) {
+        return SlotHandle();  // absent on disk too
+    }
+    Stripe& stripe = StripeOf(key);
+    std::unique_lock<std::shared_mutex> wl(stripe.lock);
+    // Recheck: a racing lifter may have filled the slot already.
+    const auto it = stripe.slots.find(key);
+    if (it != stripe.slots.end()) {
+        return SlotHandle(stripe, it->second);
+    }
+    const auto [emit, created] = stripe.slots.try_emplace(std::string(key));
+    if (created) {
+        emit->second.key_ = &emit->first;
+    }
+    KeySlot& slot = emit->second;
+    const size_t bytes = PublishLiftedLocked(slot, *payload);
+    if (bytes == 0) {
+        // Decoder failed: drop the empty slot so a later read does not cache
+        // a missing object.
+        stripe.slots.erase(emit);
+        return SlotHandle();
+    }
+    resident_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    resident_entries_.fetch_add(1, std::memory_order_relaxed);
+    MaybeEvict();
+    return SlotHandle(stripe, slot);
+}
+
+inline size_t ObjectRoute::PublishLiftedLocked(KeySlot& slot,
+                                               std::string_view payload) const {
+    if (!lift_decoder_) {
+        LOG(WARNING) << "ObjectRoute::PublishLiftedLocked: no lift decoder set";
+        return 0;
+    }
+    // The decoder emplaces slot.record_ from the payload (building ObjectMetadata
+    // and reconstructing Replica objects). It returns the charged byte cost.
+    const size_t bytes = lift_decoder_(payload, slot);
+    if (bytes == 0 || !slot.record_.has_value()) {
+        return 0;
+    }
+    const Generation generation =
+        next_generation_.fetch_add(1, std::memory_order_relaxed);
+    slot.record_->generation = generation;
+    slot.state_.fetch_or(KeySlot::kOccupied, std::memory_order_relaxed);
+    ObjectMetadata& metadata = slot.record_->metadata;
+    if (metadata.user_key != slot.key()) {
+        // Accept the lifted key as the canonical user_key if the payload's
+        // user_key was empty (some payloads store it separately).
+        if (metadata.user_key.empty()) {
+            const_cast<std::string&>(metadata.user_key) = slot.key();
+        }
+    }
+    if (!metadata.group_id.empty()) {
+        auto lease = groups_.AddMember(metadata.group_id, slot.key());
+        assert(lease != nullptr);
+        SpinLocker locker(&metadata.lock);
+        metadata.lease_ = std::move(lease);
+    }
+    object_count_.fetch_add(1, std::memory_order_relaxed);
+    return bytes;
+}
+
+inline void ObjectRoute::TearDownResidentOnlyLocked(KeySlot& slot) const {
+    // Eviction path: drop the in-memory record but KEEP the rocksdb copy.
+    const std::string& group_id = slot.record_->metadata.group_id;
+    if (!group_id.empty()) {
+        (void)groups_.RemoveMember(group_id, slot.key());
+    }
+    AccountFreed(slot);
+    slot.record_.reset();
+    slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
+    object_count_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+inline void ObjectRoute::AccountResident(const KeySlot& slot) const {
+    if (!slot.record_.has_value()) return;
+    // Charge the serialized payload size + a fixed per-slot overhead estimate.
+    const auto& meta = slot.record_->metadata;
+    size_t bytes = 256;  // fixed overhead (KeySlot, state, hooks, map node)
+    bytes += meta.user_key.size();
+    bytes += meta.group_id.size();
+    for (const auto& r : meta.GetAllReplicas()) bytes += 64;  // ~per-replica
+    resident_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    resident_entries_.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void ObjectRoute::AccountFreed(const KeySlot& slot) const {
+    if (!slot.record_.has_value()) return;
+    const auto& meta = slot.record_->metadata;
+    size_t bytes = 256;
+    bytes += meta.user_key.size();
+    bytes += meta.group_id.size();
+    for (const auto& r : meta.GetAllReplicas()) bytes += 64;
+    resident_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
+    resident_entries_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+inline void ObjectRoute::MaybeEvict() const {
+    const size_t hi_bytes = cache_config_.high_watermark_bytes;
+    const size_t lo_bytes = cache_config_.low_watermark_bytes;
+    const size_t hi_keys = cache_config_.high_watermark_keys;
+    const size_t lo_keys = cache_config_.low_watermark_keys;
+    if (hi_bytes == 0 && hi_keys == 0) return;  // no budget configured
+
+    size_t evicted = 0;
+    const size_t max_evict = cache_config_.max_evict_per_sweep;
+    while (evicted < max_evict) {
+        const size_t cur_bytes = resident_bytes_.load(std::memory_order_relaxed);
+        const size_t cur_keys = resident_entries_.load(std::memory_order_relaxed);
+        const bool over_bytes = hi_bytes != 0 && cur_bytes > hi_bytes;
+        const bool over_keys = hi_keys != 0 && cur_keys > hi_keys;
+        if (!over_bytes && !over_keys) break;          // below high
+        const bool bytes_done = hi_bytes == 0 || lo_bytes == 0 ||
+                                cur_bytes <= lo_bytes;
+        const bool keys_done = hi_keys == 0 || lo_keys == 0 ||
+                               cur_keys <= lo_keys;
+        if (bytes_done && keys_done) break;            // drove down to low
+
+        // Find a victim: the first slot whose handle refcount is 1 (only the
+        // map holds it) and that carries an object. A simple linear scan of
+        // stripes from the tail; for the PoC this is acceptable. The slot is
+        // dropped from its map under that stripe's exclusive lock.
+        KeySlot* victim = nullptr;
+        Stripe* victim_stripe = nullptr;
+        for (size_t i = 0; i < kStripeCount && victim == nullptr; ++i) {
+            std::unique_lock<std::shared_mutex> wl(stripes_[i].lock);
+            for (auto it = stripes_[i].slots.begin();
+                 it != stripes_[i].slots.end(); ++it) {
+                KeySlot& slot = it->second;
+                if (!slot.record_.has_value()) continue;
+                // refcount: state_ holds handle count + kOccupied. Sole holder
+                // and occupied => (count == 1 + kOccupied-bit) i.e. exactly 1
+                // handle bit besides occupied. A cursor/guard holding it would
+                // make count >= 2 + occupied.
+                const uint32_t st = slot.state_.load(std::memory_order_relaxed);
+                const uint32_t handles = st & ~KeySlot::kOccupied;
+                if (handles == 0) {  // only the map entry; no handle
+                    victim = &slot;
+                    victim_stripe = &stripes_[i];
+                    break;
+                }
+            }
+        }
+        if (victim == nullptr) break;  // everything pinned; stop
+        std::unique_lock<std::shared_mutex> wl(victim_stripe->lock);
+        TearDownResidentOnlyLocked(*victim);
+        ++evicted;
+    }
 }
 
 inline ObjectRoute::Cursor<LockMode::kRead> ObjectRoute::ReadCursor() const {

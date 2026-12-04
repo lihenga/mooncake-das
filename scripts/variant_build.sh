@@ -157,7 +157,9 @@ build_variant() {
     # ENABLE_MULTI_PROTOCOL keeps RDMA+HIP on the same segment (e.g. "rdma,hip")
     # so cross-node VRAM traffic can fall back to RDMA instead of HIP IPC.
     local -a cmake_args=(-DUSE_ETCD=ON -DSTORE_USE_ETCD=ON -DBUILD_UNIT_TESTS=OFF
-                         -DENABLE_MULTI_PROTOCOL=ON)
+                         -DENABLE_MULTI_PROTOCOL=ON
+                         # PoC: enable the rocksdb-backed metadata cache.
+                         -DSTORE_USE_ROCKSDB=ON)
 
     case "${variant}" in
         standard)
