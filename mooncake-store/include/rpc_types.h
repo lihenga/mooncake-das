@@ -108,6 +108,9 @@ struct PingResponse {
     ViewVersionId view_version_id;
     ClientStatus client_status;
     struct_pack::compatible<DfsRootBinding, 1> dfs_root_binding;
+    // bit 0 allows reads; bit 1 allows writes. Absent on older masters and
+    // when startup did not require bucket recovery.
+    struct_pack::compatible<uint8_t, 2> dfs_recovery_access;
 
     PingResponse() = default;
     PingResponse(ViewVersionId view_version, ClientStatus status)
@@ -120,7 +123,8 @@ struct PingResponse {
                   << ", client_status: " << response.client_status << " }";
     }
 };
-YLT_REFL(PingResponse, view_version_id, client_status, dfs_root_binding);
+YLT_REFL(PingResponse, view_version_id, client_status, dfs_root_binding,
+         dfs_recovery_access);
 
 YLT_REFL(ServiceL4Metrics, read_operations, read_bytes, read_duration_us,
          read_duration_buckets, restore_ranges, restore_bytes);

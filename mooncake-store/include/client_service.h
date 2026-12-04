@@ -810,10 +810,12 @@ class Client {
         dfs_write_allowed_.store(allow_write, std::memory_order_release);
     }
     [[nodiscard]] bool DfsReadAllowed() const {
-        return dfs_read_allowed_.load(std::memory_order_acquire);
+        return dfs_read_allowed_.load(std::memory_order_acquire) &&
+               (master_dfs_recovery_access_.load(std::memory_order_acquire) & 1);
     }
     [[nodiscard]] bool DfsWriteAllowed() const {
-        return dfs_write_allowed_.load(std::memory_order_acquire);
+        return dfs_write_allowed_.load(std::memory_order_acquire) &&
+               (master_dfs_recovery_access_.load(std::memory_order_acquire) & 2);
     }
     void SetDfsBatchTimeoutFixedMs(uint64_t timeout_ms);
     [[nodiscard]] uint64_t GetDfsBatchTimeoutFixedMs() const {
@@ -1469,6 +1471,7 @@ class Client {
     // installs memory-only immediately after setup and before warmup.
     std::atomic<bool> dfs_read_allowed_{true};
     std::atomic<bool> dfs_write_allowed_{true};
+    std::atomic<uint8_t> master_dfs_recovery_access_{3};
 
     // Tracks asynchronous DFS writes so the destructor can drain them before
     // tearing down the RPC client they report their result through.

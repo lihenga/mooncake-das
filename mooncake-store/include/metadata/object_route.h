@@ -474,6 +474,7 @@ class ObjectRoute {
     // The key held exclusively whether or not it holds an object, so the
     // caller can publish one.
     [[nodiscard]] WriteGuard WriteKey(std::string_view key);
+    [[nodiscard]] std::optional<WriteGuard> TryWriteKey(std::string_view key);
 
     // Whether `key` holds an object right now. It takes the key's lock, so a
     // caller already holding that key must not ask.
@@ -854,6 +855,13 @@ std::optional<Guard<kMode>> ObjectRoute::Acquire(
 
 inline WriteGuard ObjectRoute::WriteKey(std::string_view key) {
     return WriteGuard(this, FindOrCreateSlot(key)).HandOut();
+}
+
+inline std::optional<WriteGuard> ObjectRoute::TryWriteKey(
+    std::string_view key) {
+    WriteGuard guard(this, FindOrCreateSlot(key), std::try_to_lock);
+    if (!guard.lock_.owns_lock()) return std::nullopt;
+    return std::optional<WriteGuard>(std::move(guard).HandOut());
 }
 
 template <typename... Args>

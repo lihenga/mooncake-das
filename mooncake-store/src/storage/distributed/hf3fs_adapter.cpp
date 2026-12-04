@@ -421,8 +421,19 @@ tl::expected<std::vector<std::string>, ErrorCode> Hf3fsAdapter::ListFiles(
     }
     std::vector<std::string> result;
 
-    struct dirent* entry;
-    while ((entry = readdir(d)) != nullptr) {
+    while (true) {
+        errno = 0;
+        const auto* entry = ::readdir(d);
+        if (entry == nullptr) {
+            const int read_error = errno;
+            ::closedir(d);
+            if (read_error != 0) {
+                LOG(ERROR) << "Failed to enumerate DFS directory " << dir
+                           << ", errno=" << read_error;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            return result;
+        }
         std::string name = entry->d_name;
         if (name == "." || name == "..") continue;
         if (entry->d_type == DT_DIR) continue;
@@ -434,8 +445,6 @@ tl::expected<std::vector<std::string>, ErrorCode> Hf3fsAdapter::ListFiles(
         }
         result.push_back(name);
     }
-    closedir(d);
-    return result;
 }
 
 tl::expected<int, ErrorCode> Hf3fsAdapter::OpenFile(const std::string& path) {

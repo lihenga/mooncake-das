@@ -7759,6 +7759,7 @@ TEST_F(MasterServiceTest, DfsBucketRestartRestoresQueryableReplicas) {
         // A fresh master over the same directory must recover the committed
         // entries as COMPLETE, queryable replicas, not just allocator state.
         MasterService service;
+        WaitUntil([&] { return service.GetDfsMasterEpoch() != UUID{}; });
         for (size_t i = 0; i < keys.size(); ++i) {
             auto query = service.GetReplicaList(keys[i], TenantId::Default());
             ASSERT_TRUE(query.has_value())

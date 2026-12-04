@@ -6896,6 +6896,9 @@ void Client::StorageHeartbeatThreadMain() {
             ping_fail_count = 0;
             last_ping_success_.store(true);
             auto& ping_response = ping_result.value();
+            master_dfs_recovery_access_.store(
+                ping_response.dfs_recovery_access.value_or(3),
+                std::memory_order_release);
             if (ping_response.dfs_root_binding.has_value()) {
                 if (auto backend = std::atomic_load_explicit(
                         &heartbeat_dfs_backend_, std::memory_order_acquire)) {

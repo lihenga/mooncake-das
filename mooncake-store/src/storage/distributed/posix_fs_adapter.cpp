@@ -213,7 +213,19 @@ tl::expected<std::vector<std::string>, ErrorCode> PosixFsAdapter::ListFiles(
     }
 
     std::vector<std::string> result;
-    while (auto* entry = ::readdir(d)) {
+    while (true) {
+        errno = 0;
+        const auto* entry = ::readdir(d);
+        if (entry == nullptr) {
+            const int read_error = errno;
+            ::closedir(d);
+            if (read_error != 0) {
+                LOG(ERROR) << "Failed to enumerate DFS directory " << dir
+                           << ", errno=" << read_error;
+                return tl::make_unexpected(ErrorCode::FILE_READ_FAIL);
+            }
+            return result;
+        }
         std::string name = entry->d_name;
         if (name == "." || name == "..") continue;
         if (entry->d_type == DT_DIR) continue;
@@ -226,8 +238,6 @@ tl::expected<std::vector<std::string>, ErrorCode> PosixFsAdapter::ListFiles(
         }
         result.push_back(std::move(name));
     }
-    ::closedir(d);
-    return result;
 }
 
 tl::expected<int, ErrorCode> PosixFsAdapter::OpenFile(const std::string& path) {
