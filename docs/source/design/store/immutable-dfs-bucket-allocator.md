@@ -65,7 +65,7 @@ are consumed only by the master allocator.
 | `MOONCAKE_DFS_ROOT_DIR` | `/mnt/3fs/mooncake` | Shared directory containing bucket files. |
 | `MOONCAKE_DFS_FS_ADAPTER` | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. |
 | `MOONCAKE_DFS_ALIGNMENT` | `4096` | Power-of-two entry alignment; must divide bucket capacity. |
-| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | `524288` (512 KiB) | Bucket batch boundary, consumed by the master allocator only and applied only with the `posix` adapter. Set to `0` for the legacy per-key layout. Any value the bucket geometry cannot honor (not a power-of-two multiple of the entry alignment, larger than bucket capacity, or not dividing it) is disabled with a warning instead of failing startup; clients and non-POSIX adapters ignore it. |
+| `MOONCAKE_DFS_BUCKET_BATCH_ALIGNMENT` | `524288` (512 KiB) | POSIX bucket batch boundary for master placement and client write-run cuts. Set to `0` for the legacy per-key layout and no boundary cuts; the client still caps write runs at 4 MiB. The master disables values its bucket geometry cannot honor (not a power-of-two multiple of the entry alignment, larger than bucket capacity, or not dividing it) with a warning. Clients accept any positive power of two and ignore invalid values. Non-POSIX adapters ignore the boundary. |
 | `MOONCAKE_DFS_EVICTION_ENABLED` | `true` | Enable bucket-level eviction. |
 | `MOONCAKE_DFS_EVICTION_HIGH_WATERMARK` | `0.9` | Usage ratio that starts normal eviction. |
 | `MOONCAKE_DFS_EVICTION_LOW_WATERMARK` | `0.7` | Usage ratio at which normal eviction stops. |
@@ -81,6 +81,22 @@ allocator may allow another request to append while bucket creation is in
 progress. A nonzero batch boundary can therefore reduce usable capacity by up
 to one boundary per bucket segment; choose it together with the bucket capacity
 and expected object sizes.
+
+POSIX clients also read this setting independently when merging contiguous
+bucket writes. Each run is at most 4 MiB and contains at most 1024 iovecs.
+If the next object would exceed the cap, only its prefix up to the last
+reachable absolute batch boundary is added. Objects larger than the cap span
+multiple runs; fitting objects are kept whole. A failure in any contributing
+run fails the whole object, so the client revokes its DFS replica instead of
+committing a partial write. Later runs still execute and cannot clear that
+failure. Short writes resume from the transferred byte offset.
+
+Set the same boundary on the master and clients to obtain matching placement
+and write cuts. This is a recommendation for alignment benefits, not a wire
+compatibility requirement: the master controls the on-disk layout, while each
+client controls its write calls. Zero disables boundary cuts but does not
+restore uncapped writes for objects larger than 4 MiB. Read merging and its
+existing iovec handling are unchanged.
 
 
 ```bash

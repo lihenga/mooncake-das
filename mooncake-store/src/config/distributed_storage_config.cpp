@@ -360,9 +360,9 @@ bool DistributedStorageConfig::ValidateForBucketAllocator() const {
                    << alignment;
         return false;
     }
-    // bucket_batch_alignment is a master-side placement hint. It is validated
-    // and normalized by the bucket allocator so that a client sharing the same
-    // environment never fails to start because of it.
+    // The allocator validates bucket_batch_alignment against bucket geometry.
+    // Clients use any power-of-two value for write-run cuts and ignore invalid
+    // values, so a shared environment never prevents client startup.
     if (bucket_capacity % alignment != 0) {
         LOG(ERROR) << "DistributedStorageConfig: bucket_capacity ("
                    << bucket_capacity << ") must be a multiple of alignment ("
