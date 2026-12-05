@@ -55,6 +55,14 @@ struct MergedReadScratch {
 
 thread_local MergedReadScratch merged_read_scratch;
 
+// Last absolute batch boundary reachable without exceeding the run cap.
+// Ported from the DFE planner in PRs #178, #180 and #181.
+uint64_t CutWriteToBoundary(uint64_t end, uint64_t room, uint64_t alignment) {
+    if (alignment == 0 || room == 0) return 0;
+    const uint64_t max_end = end + room;
+    const uint64_t aligned_end = max_end - max_end % alignment;
+    return aligned_end > end ? aligned_end - end : 0;
+}
 
 }  // namespace
 
@@ -759,24 +767,66 @@ DistributedStorageBackend::BatchWriteBucket(
                             std::move(payload)});
     }
 
+    const uint64_t raw_alignment = distributed_config_.bucket_batch_alignment;
+    const uint64_t alignment = distributed_config_.fs_adapter_type == "posix" &&
+                                       IsValidBucketAlignment(raw_alignment)
+                                   ? raw_alignment
+                                   : 0;
+    constexpr size_t kMaxIov = 1024;
+    std::vector<iovec> iovs;
+    std::vector<iovec> pending;
+    std::vector<size_t> contributors;
+    const size_t capacity = std::min(kMaxIov, prepared.size());
+    iovs.reserve(capacity);
+    pending.reserve(capacity);
+    contributors.reserve(capacity);
+    // Allocate all bookkeeping before I/O. Every prepared payload is covered
+    // by the cursor below; only failures update its result, so a successful
+    // later segment cannot commit an object whose earlier segment failed.
+    for (const auto& entry : prepared) results[entry.index] = {};
+
     auto write_run = [&](size_t begin, size_t end) {
         size_t pos = begin;
+        uint64_t consumed = 0;
         while (pos < end) {
-            size_t stop = pos;
+            const int fd = prepared[pos].target.fd;
+            const uint64_t offset = prepared[pos].offset + consumed;
             uint64_t total_size = 0;
-            constexpr size_t kMaxIov = 1024;
-            while (stop < end && stop - pos < kMaxIov &&
-                   (stop == pos || total_size + prepared[stop].payload.size() <=
-                                       kMaxMergedIo)) {
-                total_size += prepared[stop].payload.size();
-                ++stop;
-            }
-
-            std::vector<iovec> iovs;
-            iovs.reserve(stop - pos);
-            for (size_t j = pos; j < stop; ++j) {
-                iovs.push_back(
-                    {prepared[j].payload.data(), prepared[j].payload.size()});
+            iovs.clear();
+            contributors.clear();
+            while (pos < end && iovs.size() < kMaxIov &&
+                   total_size < kMaxMergedIo) {
+                auto& entry = prepared[pos];
+                const uint64_t remaining = entry.payload.size() - consumed;
+                const uint64_t room = kMaxMergedIo - total_size;
+                uint64_t take = std::min(remaining, room);
+                if (iovs.empty()) {
+                    // A fitting object stays whole. Larger objects also cut
+                    // new runs at absolute boundaries, including an unaligned
+                    // initial offset. Zero disables cuts, not the 4 MiB cap.
+                    if (remaining > kMaxMergedIo) {
+                        const auto cut =
+                            CutWriteToBoundary(offset, room, alignment);
+                        if (cut != 0) take = std::min(take, cut);
+                    }
+                } else if (remaining > room) {
+                    take = CutWriteToBoundary(offset + total_size, room,
+                                              alignment);
+                    if (take == 0) break;
+                }
+                iovs.push_back({entry.payload.data() + consumed,
+                                static_cast<size_t>(take)});
+                contributors.push_back(entry.index);
+                total_size += take;
+                consumed += take;
+                if (consumed == entry.payload.size()) {
+                    ++pos;
+                    consumed = 0;
+                } else {
+                    // A boundary cut ends this run; do not merge its tail
+                    // back in and lose the aligned endpoint.
+                    break;
+                }
             }
 
             uint64_t written = 0;
@@ -784,8 +834,7 @@ DistributedStorageBackend::BatchWriteBucket(
             uint64_t iov_consumed = 0;
             ErrorCode error = ErrorCode::OK;
             while (written < total_size) {
-                std::vector<iovec> pending;
-                pending.reserve(iovs.size() - iov_index);
+                pending.clear();
                 pending.push_back(
                     {static_cast<char*>(iovs[iov_index].iov_base) +
                          iov_consumed,
@@ -794,14 +843,13 @@ DistributedStorageBackend::BatchWriteBucket(
                     pending.push_back(iovs[j]);
                 }
                 auto result = fs_adapter_->WriteAt(
-                    prepared[pos].target.fd, pending.data(),
-                    static_cast<int>(pending.size()),
-                    static_cast<int64_t>(prepared[pos].offset + written));
+                    fd, pending.data(), static_cast<int>(pending.size()),
+                    static_cast<int64_t>(offset + written));
                 if (!result) {
                     error = result.error();
                     break;
                 }
-                if (*result == 0) {
+                if (*result == 0 || *result > total_size - written) {
                     error = ErrorCode::FILE_WRITE_FAIL;
                     break;
                 }
@@ -820,17 +868,14 @@ DistributedStorageBackend::BatchWriteBucket(
                     }
                 }
             }
-            if (error == ErrorCode::OK && written == total_size) {
-                for (size_t j = pos; j < stop; ++j) {
-                    results[prepared[j].index] = {};
-                }
-            } else {
+            if (error != ErrorCode::OK || written != total_size) {
                 if (error == ErrorCode::OK) error = ErrorCode::FILE_WRITE_FAIL;
-                for (size_t j = pos; j < stop; ++j) {
-                    results[prepared[j].index] = tl::make_unexpected(error);
+                for (size_t index : contributors) {
+                    if (results[index]) {
+                        results[index] = tl::make_unexpected(error);
+                    }
                 }
             }
-            pos = stop;
         }
     };
     size_t run = 0;

@@ -21,7 +21,10 @@ struct DistributedStorageConfig {
     // PutStart allocations because they use BatchAllocate internally. Zero
     // preserves the existing per-key allocation behavior. Padding before the
     // boundary is reserved space, so nonzero values can reduce usable capacity
-    // by up to one boundary per bucket segment.
+    // by up to one boundary per bucket segment. POSIX clients also use this
+    // boundary when cutting capped batch-write runs; zero disables those cuts
+    // but retains the 4 MiB write-run cap. Set the same value on master and
+    // clients to get matching placement and write boundaries.
     uint64_t bucket_batch_alignment = 512 * 1024;
     bool single_tenant = true;
     bool eviction_enabled = true;
@@ -88,8 +91,8 @@ struct DistributedStorageConfig {
     uint64_t batch_timeout_fixed_ms = kDefaultDfsBatchTimeoutFixedMs;
     // Bound DFS reads whose filesystem I/O has not actually completed. A
     // timeout keeps both charges until the background read really returns.
-    uint64_t batch_get_max_inflight_batches = 8;
-    uint64_t batch_get_max_inflight_bytes = 8ULL * 1024 * 1024 * 1024;
+    uint64_t batch_get_max_inflight_batches = 32;
+    uint64_t batch_get_max_inflight_bytes = 30ULL * 1024 * 1024 * 1024;
     // Cleared by FromEnvironment() when MOONCAKE_DFS_ALLOCATOR_TYPE names an
     // unknown allocator, so the master can reject the configuration instead of
     // silently defaulting to SHARD.

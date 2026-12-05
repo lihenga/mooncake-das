@@ -1301,6 +1301,214 @@ TEST_F(DfsBucketBackendTest, ShortWriteIsResumedNotReportedAsFailure) {
     EXPECT_EQ(ReadObject(key, *desc), value);
 }
 
+// Records actual calls at the existing adapter seam; all successful transfers
+// still use pwritev against the temporary bucket file.
+class RecordingBucketWriteAdapter : public FaultyPosixFsAdapter {
+   public:
+    struct Call {
+        uint64_t offset;
+        size_t bytes;
+        int iovcnt;
+    };
+    std::vector<Call> calls;
+
+    tl::expected<size_t, ErrorCode> WriteAt(int fd, const iovec* iov,
+                                            int iovcnt,
+                                            int64_t offset) override {
+        size_t bytes = 0;
+        for (int i = 0; i < iovcnt; ++i) bytes += iov[i].iov_len;
+        calls.push_back({static_cast<uint64_t>(offset), bytes, iovcnt});
+        return FaultyPosixFsAdapter::WriteAt(fd, iov, iovcnt, offset);
+    }
+};
+
+class DfsBucketWriteRunsTest : public ::testing::Test {
+   protected:
+    static constexpr uint64_t kMiB = 1024 * 1024;
+    static constexpr uint64_t kKiB = 1024;
+
+    void Prepare(uint64_t start, const std::vector<size_t>& sizes,
+                 uint64_t write_alignment, uint64_t entry_alignment = 4096) {
+        backend_.reset();
+        allocator_.reset();
+        requests_.clear();
+        tmp_ = std::make_unique<BucketTempDir>("dfs_write_runs");
+        auto config = MakeBucketConfig(tmp_->path());
+        config.bucket_capacity = 64 * kMiB;
+        config.alignment = entry_alignment;
+        allocator_ = std::make_unique<ImmutableBucketAllocator>();
+        ASSERT_TRUE(allocator_->Init(config));
+        if (start != 0) ASSERT_TRUE(allocator_->Allocate("padding", start));
+
+        // Keep placement contiguous while independently setting the client's
+        // write boundary, including unaligned starts and small powers of two.
+        config.bucket_batch_alignment = write_alignment;
+        FileStorageConfig file_config;
+        file_config.storage_backend_type = StorageBackendType::kDistributed;
+        file_config.storage_filepath = tmp_->path();
+        auto adapter = std::make_unique<RecordingBucketWriteAdapter>();
+        adapter_ = adapter.get();
+        backend_ = MakeTestBackend(file_config, config, std::move(adapter));
+        ASSERT_TRUE(backend_->Init());
+
+        values_.resize(sizes.size());
+        slices_.resize(sizes.size());
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            const auto key = "write_" + std::to_string(i);
+            auto desc = allocator_->Allocate(key, sizes[i]);
+            ASSERT_TRUE(desc);
+            values_[i].resize(sizes[i]);
+            for (size_t j = 0; j < sizes[i]; ++j) {
+                values_[i][j] = static_cast<char>((desc->offset + j) % 251);
+            }
+            // The public backend packs arbitrary input slices into one object.
+            const size_t split = sizes[i] / 3;
+            slices_[i] = {{values_[i].data(), split},
+                          {values_[i].data() + split, sizes[i] - split}};
+            requests_.push_back({key, *desc, slices_[i]});
+        }
+    }
+
+    void CheckStored(size_t index, size_t begin = 0, size_t length = 0) {
+        if (length == 0) length = values_[index].size() - begin;
+        const auto& desc = requests_[index].descriptor;
+        std::ifstream input(desc.file_path, std::ios::binary);
+        ASSERT_TRUE(input);
+        input.seekg(desc.offset + begin);
+        std::string actual(length, '\0');
+        ASSERT_TRUE(input.read(actual.data(), actual.size()));
+        EXPECT_EQ(actual, values_[index].substr(begin, length));
+    }
+
+    std::unique_ptr<BucketTempDir> tmp_;
+    std::unique_ptr<ImmutableBucketAllocator> allocator_;
+    std::shared_ptr<DistributedStorageBackend> backend_;
+    RecordingBucketWriteAdapter* adapter_ = nullptr;
+    std::vector<std::string> values_;
+    std::vector<std::vector<Slice>> slices_;
+    std::vector<DfsWriteRequest> requests_;
+};
+
+TEST_F(DfsBucketWriteRunsTest, BoundaryCutsAndCapsPreserveBytes) {
+    struct Case {
+        uint64_t start;
+        std::vector<size_t> sizes;
+        uint64_t alignment;
+        std::vector<size_t> run_sizes;
+        uint64_t entry_alignment = 4096;
+    };
+    const std::vector<Case> cases{
+        {0,
+         {3 * kMiB, 768 * kKiB, 768 * kKiB},
+         512 * kKiB,
+         {4 * kMiB, 512 * kKiB}},
+        {0, {3 * kMiB, 768 * kKiB, 768 * kKiB}, 0, {3840 * kKiB, 768 * kKiB}},
+        {96 * kKiB, {4 * kMiB}, 512 * kKiB, {4 * kMiB}},
+        {96 * kKiB, {6 * kMiB}, 512 * kKiB, {4000 * kKiB, 2144 * kKiB}},
+        {13 * kMiB, {6 * kMiB}, 8 * kMiB, {3 * kMiB, 3 * kMiB}},
+        {13 * kMiB, {10 * kMiB}, 8 * kMiB, {3 * kMiB, 4 * kMiB, 3 * kMiB}},
+        {96 * kKiB, {10 * kMiB}, 0, {4 * kMiB, 4 * kMiB, 2 * kMiB}},
+        {96 * kKiB, {10 * kMiB}, 3 * kMiB, {4 * kMiB, 4 * kMiB, 2 * kMiB}},
+        {1024, {4 * kMiB + 4096}, 2048, {4 * kMiB - 1024, 5120}, 1},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(::testing::Message() << "start=" << test.start
+                                          << " alignment=" << test.alignment
+                                          << " size=" << test.sizes.front());
+        ASSERT_NO_FATAL_FAILURE(Prepare(test.start, test.sizes, test.alignment,
+                                        test.entry_alignment));
+        const auto results = backend_->BatchWrite(requests_);
+        ASSERT_EQ(results.size(), test.sizes.size());
+        for (size_t i = 0; i < results.size(); ++i) {
+            ASSERT_TRUE(results[i]);
+            CheckStored(i);
+        }
+        ASSERT_EQ(adapter_->calls.size(), test.run_sizes.size());
+        uint64_t offset = test.start;
+        for (size_t i = 0; i < test.run_sizes.size(); ++i) {
+            EXPECT_EQ(adapter_->calls[i].offset, offset);
+            EXPECT_EQ(adapter_->calls[i].bytes, test.run_sizes[i]);
+            EXPECT_LE(adapter_->calls[i].bytes, 4 * kMiB);
+            offset += test.run_sizes[i];
+        }
+    }
+}
+
+TEST_F(DfsBucketWriteRunsTest, IovecLimitEndsWriteRun) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(0, std::vector<size_t>(1025, 1), 0, 1));
+    const auto results = backend_->BatchWrite(requests_);
+    ASSERT_EQ(results.size(), 1025u);
+    for (size_t i = 0; i < results.size(); ++i) {
+        ASSERT_TRUE(results[i]);
+        CheckStored(i);
+    }
+    ASSERT_EQ(adapter_->calls.size(), 2u);
+    EXPECT_EQ(adapter_->calls[0].iovcnt, 1024);
+    EXPECT_EQ(adapter_->calls[0].bytes, 1024u);
+    EXPECT_EQ(adapter_->calls[1].offset, 1024u);
+    EXPECT_EQ(adapter_->calls[1].iovcnt, 1);
+}
+
+TEST_F(DfsBucketWriteRunsTest, ShortWriteResumesAcrossObjectAndRunBoundaries) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(0, {3 * kMiB, 2 * kMiB}, 512 * kKiB));
+    adapter_->ShortWriteCall(1, 3 * kMiB + 123);
+    const auto results = backend_->BatchWrite(requests_);
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_TRUE(results[0]);
+    ASSERT_TRUE(results[1]);
+    CheckStored(0);
+    CheckStored(1);
+    ASSERT_EQ(adapter_->calls.size(), 3u);
+    EXPECT_EQ(adapter_->calls[1].offset, 3 * kMiB + 123);
+    EXPECT_EQ(adapter_->calls[2].offset, 4 * kMiB);
+}
+
+TEST_F(DfsBucketWriteRunsTest, AnyFailedSegmentFailsObjectButNotLaterNeighbor) {
+    for (int failed_call : {1, 2, 3}) {
+        SCOPED_TRACE(failed_call);
+        ASSERT_NO_FATAL_FAILURE(Prepare(0, {10 * kMiB, 1 * kMiB}, 0));
+        adapter_->FailWriteCall(failed_call);
+        const auto results = backend_->BatchWrite(requests_);
+        ASSERT_EQ(results.size(), 2u);
+        ASSERT_FALSE(results[0]);
+        EXPECT_EQ(results[0].error(), ErrorCode::FILE_WRITE_FAIL);
+        // A failure in run 3 affects both objects sharing that run. Earlier
+        // failures affect only the spanning object, even if later runs pass.
+        EXPECT_EQ(results[1].has_value(), failed_call != 3);
+        ASSERT_EQ(adapter_->calls.size(), 3u);
+        const size_t successful_begin = failed_call == 1 ? 4 * kMiB : 0;
+        CheckStored(0, successful_begin, 4 * kMiB);
+        if (failed_call != 3) CheckStored(1);
+    }
+}
+
+TEST_F(DfsBucketWriteRunsTest, ZeroWriteFailsObjectDespiteSuccessfulTail) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(0, {6 * kMiB}, 0));
+    adapter_->ShortWriteCall(1, 0);
+    const auto results = backend_->BatchWrite(requests_);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_FALSE(results[0]);
+    EXPECT_EQ(results[0].error(), ErrorCode::FILE_WRITE_FAIL);
+    ASSERT_EQ(adapter_->calls.size(), 2u);
+    CheckStored(0, 4 * kMiB, 2 * kMiB);
+}
+
+TEST_F(DfsBucketWriteRunsTest, SplitObjectKeepsZeroPadding) {
+    ASSERT_NO_FATAL_FAILURE(Prepare(0, {4 * kMiB + 7}, 512 * kKiB));
+    const auto results = backend_->BatchWrite(requests_);
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    CheckStored(0);
+    const auto& desc = requests_[0].descriptor;
+    std::ifstream input(desc.file_path, std::ios::binary);
+    input.seekg(desc.offset + desc.object_size);
+    std::string padding(desc.aligned_size - desc.object_size, 'X');
+    ASSERT_TRUE(input.read(padding.data(), padding.size()));
+    EXPECT_EQ(padding, std::string(padding.size(), '\0'));
+    ASSERT_EQ(adapter_->calls.size(), 2u);
+    EXPECT_EQ(adapter_->calls[1].bytes, kAlignment);
+}
+
 TEST_F(DfsBucketBackendTest, ReadFailurePropagates) {
     const std::string key = "read_fail";
     const std::string value(100, 'R');
