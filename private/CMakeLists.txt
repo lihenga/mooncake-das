@@ -25,13 +25,16 @@ set(MOONCAKE_PRIVATE_EXT_INSTALL_DIR
 option(MOONCAKE_ENABLE_DFE "Build the DFS data-plane provider" ON)
 option(MOONCAKE_ENABLE_AHE "Build the accelerator H2D provider (requires HIP)"
        OFF)
+option(MOONCAKE_ENABLE_AHE_TEST "Build the AHE device regression check" OFF)
 
 # ctest must be enabled at the top level to register the provider's checks.
+if(MOONCAKE_ENABLE_DFE OR MOONCAKE_ENABLE_AHE_TEST)
+  enable_testing()
+endif()
 if(MOONCAKE_ENABLE_DFE)
-    enable_testing()
-    add_subdirectory(dfe)
+  add_subdirectory(dfe)
 endif()
 
 if(MOONCAKE_ENABLE_AHE)
-    add_subdirectory(ahe)
+  add_subdirectory(ahe)
 endif()

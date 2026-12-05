@@ -16,12 +16,15 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <list>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -60,7 +63,6 @@ struct DescriptorBuffer {
     void* host = nullptr;
     void* device = nullptr;
     size_t capacity = 0;
-    size_t slot = 0;
 };
 
 struct StreamSlot {
@@ -83,7 +85,6 @@ struct StreamSlot {
 
     hipStream_t stream = nullptr;
     int ordinal = -1;
-    DescriptorBuffer idle;
     std::mutex mutex;
     std::condition_variable task_cv;
     std::condition_variable done_cv;
@@ -91,6 +92,8 @@ struct StreamSlot {
     bool has_task = false;
     bool stopping = false;
     bool result = false;
+    uint64_t runtime_lock_wait_us = 0;
+    uint64_t stream_sync_us = 0;
 };
 
 struct DeviceHandle {
@@ -98,12 +101,77 @@ struct DeviceHandle {
     std::vector<std::unique_ptr<StreamSlot>> slots;
     // Mapped descriptor arrays still referenced by a queued kernel.
     std::list<DescriptorBuffer> pending_descriptors;
+    std::list<DescriptorBuffer> idle_descriptors;
+    size_t descriptor_bytes = 0;
+    size_t descriptor_allocations = 0;
+    size_t descriptor_reuses = 0;
+    size_t descriptor_dma_fallbacks = 0;
 };
 
-constexpr size_t kMaxCachedDescriptorBytes = 64 * 1024;
-constexpr size_t kMaxIdleDescriptorBytes = 1024 * 1024;
-// Process-wide cache budget; protected by HipRuntimeStateMutex().
-size_t idle_descriptor_bytes = 0;
+// Includes pending and idle allocations; exhaustion uses the existing DMA path.
+constexpr size_t kMaxDescriptorPoolBytes = 64 * 1024 * 1024;
+using Clock = std::chrono::steady_clock;
+
+uint64_t ElapsedUs(Clock::time_point start, Clock::time_point end) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(end - start)
+        .count();
+}
+
+bool TraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MC_STORE_DFS_READ_TRACE");
+        return value && (std::strcmp(value, "1") == 0 ||
+                         std::strcmp(value, "true") == 0);
+    }();
+    return enabled;
+}
+
+// Caller holds the runtime lock. Nodes remain owned until handle destruction,
+// avoiding hipHostFree's implicit device synchronization in submit/sync.
+std::list<DescriptorBuffer>::iterator AcquireDescriptor(DeviceHandle& handle,
+                                                        size_t bytes) {
+    auto best = handle.idle_descriptors.end();
+    for (auto it = handle.idle_descriptors.begin();
+         it != handle.idle_descriptors.end(); ++it) {
+        if (it->device && it->capacity >= bytes &&
+            (best == handle.idle_descriptors.end() ||
+             it->capacity < best->capacity)) {
+            best = it;
+        }
+    }
+    if (best != handle.idle_descriptors.end()) {
+        ++handle.descriptor_reuses;
+        return best;
+    }
+    if (bytes > kMaxDescriptorPoolBytes - handle.descriptor_bytes) {
+        ++handle.descriptor_dma_fallbacks;
+        return best;
+    }
+    size_t capacity = 64 * 1024;
+    while (capacity < bytes) capacity *= 2;
+    if (capacity > kMaxDescriptorPoolBytes - handle.descriptor_bytes) {
+        capacity = bytes;
+    }
+    // Allocate tracking first, so an exception cannot lose a pinned allocation.
+    handle.idle_descriptors.emplace_back();
+    auto descriptor = std::prev(handle.idle_descriptors.end());
+    if (hipHostMalloc(&descriptor->host, capacity, hipHostMallocMapped) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        handle.idle_descriptors.erase(descriptor);
+        return handle.idle_descriptors.end();
+    }
+    descriptor->capacity = capacity;
+    handle.descriptor_bytes += capacity;
+    ++handle.descriptor_allocations;
+    if (hipHostGetDevicePointer(&descriptor->device, descriptor->host, 0) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        descriptor->device = nullptr;
+        return handle.idle_descriptors.end();
+    }
+    return descriptor;
+}
 
 struct KernelModule {
     hipModule_t module = nullptr;
@@ -233,15 +301,22 @@ void StartWorker(int ordinal, StreamSlot* slot) {
             lock.unlock();
 
             bool ok = false;
+            const auto lock_start = Clock::now();
+            auto sync_start = lock_start;
+            auto sync_end = lock_start;
             {
                 std::shared_lock<std::shared_mutex> runtime(
                     HipRuntimeStateMutex());
+                sync_start = Clock::now();
                 ok = hipStreamSynchronize(slot->stream) == hipSuccess;
+                sync_end = Clock::now();
                 if (!ok) (void)hipGetLastError();
             }
 
             lock.lock();
             slot->result = ok;
+            slot->runtime_lock_wait_us = ElapsedUs(lock_start, sync_start);
+            slot->stream_sync_us = ElapsedUs(sync_start, sync_end);
             slot->has_task = false;
             lock.unlock();
             slot->done_cv.notify_all();
@@ -252,6 +327,7 @@ void StartWorker(int ordinal, StreamSlot* slot) {
 int SyncHandle(DeviceHandle* handle) {
     if (handle == nullptr) return MOONCAKE_EXT_STATUS_INVALID_ARGUMENT;
     if (handle->slots.empty()) return MOONCAKE_EXT_STATUS_UNAVAILABLE;
+    const auto start = Clock::now();
 
     for (auto& slot : handle->slots) {
         std::lock_guard<std::mutex> lock(slot->mutex);
@@ -262,10 +338,13 @@ int SyncHandle(DeviceHandle* handle) {
     // Capture ownership before the stream boundary. A concurrent submission
     // stays pending for the next sync, even if this sync also waits for it.
     std::list<DescriptorBuffer> descriptors;
+    auto capture_acquired = start;
     {
         std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
+        capture_acquired = Clock::now();
         descriptors.splice(descriptors.end(), handle->pending_descriptors);
     }
+    const auto captured = Clock::now();
     for (auto& slot : handle->slots) {
         std::lock_guard<std::mutex> lock(slot->mutex);
         slot->has_task = true;
@@ -273,34 +352,53 @@ int SyncHandle(DeviceHandle* handle) {
     for (auto& slot : handle->slots) slot->task_cv.notify_one();
 
     bool ok = true;
+    uint64_t max_worker_lock_wait_us = 0;
+    uint64_t max_stream_sync_us = 0;
     for (auto& slot : handle->slots) {
         std::unique_lock<std::mutex> lock(slot->mutex);
         slot->done_cv.wait(lock, [&slot] { return !slot->has_task; });
         ok = ok && slot->result;
+        max_worker_lock_wait_us =
+            std::max(max_worker_lock_wait_us, slot->runtime_lock_wait_us);
+        max_stream_sync_us = std::max(max_stream_sync_us, slot->stream_sync_us);
     }
 
+    const auto workers_done = Clock::now();
     std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
-    if (hipSetDevice(handle->ordinal) != hipSuccess) {
-        (void)hipGetLastError();
-        ok = false;
-    }
+    const auto recycle_acquired = Clock::now();
     if (!ok) {
         // A failed sync does not prove that the device stopped reading.
         handle->pending_descriptors.splice(handle->pending_descriptors.end(),
                                            descriptors);
-        return MOONCAKE_EXT_STATUS_IO_ERROR;
+    } else {
+        handle->idle_descriptors.splice(handle->idle_descriptors.end(),
+                                        descriptors);
     }
-    for (auto& descriptor : descriptors) {
-        auto& idle = handle->slots[descriptor.slot]->idle;
-        if (descriptor.capacity <= kMaxCachedDescriptorBytes &&
-            descriptor.capacity > idle.capacity &&
-            idle_descriptor_bytes - idle.capacity + descriptor.capacity <=
-                kMaxIdleDescriptorBytes) {
-            idle_descriptor_bytes =
-                idle_descriptor_bytes - idle.capacity + descriptor.capacity;
-            std::swap(idle, descriptor);
-        }
-        if (descriptor.host) (void)hipHostFree(descriptor.host);
+    const size_t pool_bytes = handle->descriptor_bytes;
+    const size_t allocations = handle->descriptor_allocations;
+    const size_t reuses = handle->descriptor_reuses;
+    const size_t dma_fallbacks = handle->descriptor_dma_fallbacks;
+    runtime.unlock();
+    const auto end = Clock::now();
+    if (TraceEnabled()) {
+        std::fprintf(
+            stderr,
+            "ahe_sync: device=%d success=%d capture_us=%llu "
+            "worker_join_us=%llu max_worker_lock_wait_us=%llu "
+            "max_stream_sync_us=%llu recycle_lock_wait_us=%llu "
+            "recycle_us=%llu total_us=%llu descriptor_pool_bytes=%zu "
+            "descriptor_allocations=%zu descriptor_reuses=%zu "
+            "descriptor_dma_fallbacks=%zu\n",
+            handle->ordinal, static_cast<int>(ok),
+            static_cast<unsigned long long>(ElapsedUs(start, capture_acquired)),
+            static_cast<unsigned long long>(ElapsedUs(captured, workers_done)),
+            static_cast<unsigned long long>(max_worker_lock_wait_us),
+            static_cast<unsigned long long>(max_stream_sync_us),
+            static_cast<unsigned long long>(
+                ElapsedUs(workers_done, recycle_acquired)),
+            static_cast<unsigned long long>(ElapsedUs(recycle_acquired, end)),
+            static_cast<unsigned long long>(ElapsedUs(start, end)), pool_bytes,
+            allocations, reuses, dma_fallbacks);
     }
     return ok ? MOONCAKE_EXT_STATUS_OK : MOONCAKE_EXT_STATUS_IO_ERROR;
 }
@@ -391,31 +489,10 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
         bool grouped_kernel = false;
         if (LoadKernel(handle->ordinal, grouped_shape, &function,
                        &grouped_kernel)) {
-            DescriptorBuffer descriptor;
-            std::swap(descriptor, slot.idle);
-            idle_descriptor_bytes -= descriptor.capacity;
             const size_t descriptor_bytes = range_count * sizeof(DeviceRange);
-            if (descriptor.capacity < descriptor_bytes) {
-                if (descriptor.host) (void)hipHostFree(descriptor.host);
-                descriptor = {};
-                if (hipHostMalloc(&descriptor.host, descriptor_bytes,
-                                  hipHostMallocMapped) == hipSuccess) {
-                    descriptor.capacity = descriptor_bytes;
-                    if (hipHostGetDevicePointer(&descriptor.device,
-                                                descriptor.host,
-                                                0) != hipSuccess) {
-                        (void)hipGetLastError();
-                        (void)hipHostFree(descriptor.host);
-                        descriptor = {};
-                    }
-                } else {
-                    (void)hipGetLastError();
-                }
-            }
-            if (descriptor.host) {
-                descriptor.slot =
-                    static_cast<size_t>(stream_key) % handle->slots.size();
-                auto* descriptors = static_cast<DeviceRange*>(descriptor.host);
+            auto descriptor = AcquireDescriptor(*handle, descriptor_bytes);
+            if (descriptor != handle->idle_descriptors.end()) {
+                auto* descriptors = static_cast<DeviceRange*>(descriptor->host);
                 for (size_t i = 0; i < range_count; ++i) {
                     descriptors[i] = DeviceRange{
                         ranges[i].dst,
@@ -423,7 +500,7 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
                         ranges[i].size};
                 }
                 uint64_t count = range_count;
-                void* device_descriptors = descriptor.device;
+                void* device_descriptors = descriptor->device;
                 void* args[] = {&device_descriptors, &count};
                 size_t blocks = range_count;
                 if (grouped_kernel) {
@@ -440,23 +517,17 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
                             1 + (range_count - 1) / (kGroupsPerBlock * rounds);
                     }
                 }
-                // Allocate tracking before launch so exceptions cannot
-                // orphan descriptors already being read by the device.
-                try {
-                    handle->pending_descriptors.push_back(descriptor);
-                } catch (...) {
-                    (void)hipHostFree(descriptor.host);
-                    return MOONCAKE_EXT_STATUS_IO_ERROR;
-                }
+                handle->pending_descriptors.splice(
+                    handle->pending_descriptors.end(), handle->idle_descriptors,
+                    descriptor);
                 const hipError_t launch = hipModuleLaunchKernel(
                     function, static_cast<unsigned int>(blocks), 1, 1,
                     kKernelThreads, 1, 1, 0, slot.stream, args, nullptr);
                 if (launch == hipSuccess) {
                     return MOONCAKE_EXT_STATUS_OK;
                 }
-                handle->pending_descriptors.pop_back();
+                // Keep ownership until sync, including an uncertain launch.
                 (void)hipGetLastError();
-                (void)hipHostFree(descriptor.host);
             }
         }
     }
@@ -490,9 +561,8 @@ void DestroyEntry(void*, void* opaque) {
     {
         std::unique_lock<std::shared_mutex> runtime(HipRuntimeStateMutex());
         (void)hipSetDevice(handle->ordinal);
-        for (auto& slot : handle->slots) {
-            idle_descriptor_bytes -= slot->idle.capacity;
-            if (slot->idle.host) (void)hipHostFree(slot->idle.host);
+        for (auto& descriptor : handle->idle_descriptors) {
+            if (descriptor.host) (void)hipHostFree(descriptor.host);
         }
     }
     delete handle;

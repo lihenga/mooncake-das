@@ -312,6 +312,28 @@ AHE 用例覆盖 kernel 入口、descriptor 重用、稀疏尾批次、非对齐
 
 ---
 
+### 6.2 AHE descriptor 生命周期回归
+
+在 HIP/DTK 设备环境显式开启设备检查：
+
+```bash
+cmake -S private -B private/build -DMOONCAKE_ENABLE_AHE=ON \
+  -DMOONCAKE_ENABLE_AHE_TEST=ON
+bash private/package_private_ext.sh
+```
+
+`ahe_descriptor_pool_test` 检查大于 64KiB 的 descriptor 重用、多次提交的
+所有权、同步失败重试、容量耗尽后的 DMA 回退及 handle 销毁回收。
+无 HIP 设备时报告 SKIP，不表示设备验证通过。
+
+每个设备 handle 的 descriptor 池最多 64MiB，包含 pending 和 idle；
+成功同步后只归还池，不调用会隐式设备同步的 `hipHostFree`。
+容量不足时保留原有 DMA 回退，handle 销毁时统一释放。
+
+设置 `MC_STORE_DFS_READ_TRACE=1` 后，`ahe_sync:` 日志拆分 capture、worker
+等待、stream 同步、回收锁等待和回收耗时，并记录池分配、复用及容量回退次数。
+各 worker 的最大耗时存在重叠，不能直接相加。该检查不替代模型服务 TTFT 对照。
+
 ## 7. 性能对比步骤
 
 1. 固定同一构建产物、同一数据、同一并发，清 page cache 或统一预热；
