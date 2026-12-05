@@ -36,6 +36,7 @@
 #include "ext/dfe_loader.h"
 #include "master_metric_manager.h"
 #include "read_plan.h"
+#include "runtime_log_config.h"
 #include "pinned_buffer_pool.h"
 #include "real_client.h"
 #include "storage/distributed/distributed_storage_backend.h"
@@ -1158,6 +1159,95 @@ TEST_F(RealClientDfsPrefetchTest, StartupDisableRefusesActiveSession) {
     EXPECT_TRUE(py_client_->dfs_prefetch_arena_available());
     EXPECT_EQ(py_client_->file_storage_->UnifiedBufferCapacity(), 24576);
     EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+}
+
+TEST_F(RealClientDfsPrefetchTest,
+       FullyPrefetchedRestoreIgnoresReadChunkBudget) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "65536");
+    const std::vector<std::string> keys{"cached_chunk_a", "cached_chunk_b",
+                                        "cached_chunk_c"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17844", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    SetPrefetchLimit(24576);
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+    for (const auto& key : keys)
+        SetSessionDeadline(key, std::chrono::steady_clock::time_point::max());
+    ASSERT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>(keys.size(), 0));
+    // Even a cached object larger than the read chunk needs no staging bytes.
+    py_client_->SetDfsReadChunkSize(2048);
+    std::vector<std::string> outputs(keys.size(), std::string(4096, '?'));
+    std::vector<std::vector<void*>> buffers;
+    for (auto& output : outputs) {
+        ASSERT_EQ(py_client_->register_buffer(output.data(), output.size()), 0);
+        buffers.push_back({output.data()});
+    }
+    const bool old_trace = GetDfsReadTraceEnabled();
+    SetDfsReadTraceEnabled(true);
+    ::testing::internal::CaptureStderr();
+    const auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        keys, buffers, std::vector<std::vector<size_t>>(keys.size(), {4096}),
+        std::vector<std::vector<size_t>>(keys.size(), {0}));
+    const auto trace = ::testing::internal::GetCapturedStderr();
+    SetDfsReadTraceEnabled(old_trace);
+    EXPECT_EQ(results, std::vector<int>(keys.size(), 4096));
+    EXPECT_EQ(outputs, sources_);
+    EXPECT_NE(trace.find("restore_chunk=1/1"), std::string::npos) << trace;
+    EXPECT_NE(trace.find("restore_chunk_plan_total_bytes=0"), std::string::npos)
+        << trace;
+    EXPECT_NE(trace.find("prefetch_cache_hits=3"), std::string::npos) << trace;
+    EXPECT_NE(trace.find("dfs_batch_entries=0"), std::string::npos) << trace;
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    for (auto& output : outputs)
+        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
+}
+
+TEST_F(RealClientLeasePrefetchTest,
+       MixedRestorePinsCachedSourceBeforeChunkingColdReads) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar unified_buffer("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "65536");
+    const std::vector<std::string> keys{"chunk_cold_a", "chunk_cold_b",
+                                        "chunk_cached"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17845", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    SetPrefetchLimit(24576);
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(keys.size(), 0));
+    for (const auto& key : keys)
+        SetSessionDeadline(key, std::chrono::steady_clock::time_point::max());
+    ASSERT_EQ(py_client_->batch_get_session_prefetch({keys[2]}),
+              std::vector<int>{0});
+    py_client_->SetDfsReadChunkSize(4096);
+    std::atomic<size_t> reads{0};
+    ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook([&] {
+        if (++reads == 1) {
+            // The later chunk must retain the admitted source after cache GC.
+            py_client_->batch_get_session_end({keys[2]});
+        }
+    }));
+    std::vector<std::string> outputs(keys.size(), std::string(4096, '?'));
+    std::vector<std::vector<void*>> buffers;
+    for (auto& output : outputs) {
+        ASSERT_EQ(py_client_->register_buffer(output.data(), output.size()), 0);
+        buffers.push_back({output.data()});
+    }
+    const auto results = py_client_->batch_get_into_multi_buffer_ranges(
+        keys, buffers, std::vector<std::vector<size_t>>(keys.size(), {4096}),
+        std::vector<std::vector<size_t>>(keys.size(), {0}));
+    EXPECT_EQ(results, std::vector<int>(keys.size(), 4096));
+    EXPECT_EQ(outputs, sources_);
+    EXPECT_EQ(reads.load(), 2u);
+    EXPECT_EQ(py_client_->get_session_prefetch_cache_.count(keys[2]), 0u);
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    for (auto& output : outputs)
+        EXPECT_EQ(py_client_->unregister_buffer(output.data()), 0);
 }
 
 TEST_F(RealClientDfsPrefetchTest,

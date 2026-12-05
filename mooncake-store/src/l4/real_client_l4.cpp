@@ -224,6 +224,22 @@ using l4::DetachPrefetchedSessionBuffer;
 using l4::FilterQueryResult;
 using l4::SelectSessionReplica;
 
+namespace {
+bool ValidSessionSourceHandle(const SessionRangeReadRequest *entry,
+                              const std::shared_ptr<BufferHandle> &handle) {
+    uint64_t source_size = calculate_total_size(entry->replica);
+    if (entry->replica.is_dfs_replica()) {
+        const auto &descriptor = entry->replica.get_dfs_descriptor();
+        source_size = descriptor.aligned_size > 0 ? descriptor.aligned_size
+                                                  : descriptor.object_size;
+    }
+    return handle && handle->ptr() &&
+           source_size >= calculate_total_size(entry->replica) &&
+           source_size <= std::numeric_limits<size_t>::max() &&
+           static_cast<size_t>(source_size) <= handle->size();
+}
+}  // namespace
+
 class RealClient::DfsAsyncScatterContext {
    private:
     struct Target {
@@ -1172,21 +1188,6 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
     DfsAsyncScatterContext async_scatter(*this, *dfs_h2d_stream_pool_,
                                          trace_enabled);
 
-    auto valid_source_handle = [](const SessionRangeReadRequest *entry,
-                                  const std::shared_ptr<BufferHandle> &handle) {
-        uint64_t source_size = calculate_total_size(entry->replica);
-        if (entry->replica.is_dfs_replica()) {
-            const auto &descriptor = entry->replica.get_dfs_descriptor();
-            source_size = descriptor.aligned_size > 0
-                              ? descriptor.aligned_size
-                              : descriptor.object_size;
-        }
-        return handle && handle->ptr() &&
-               source_size >= calculate_total_size(entry->replica) &&
-               source_size <= std::numeric_limits<size_t>::max() &&
-               static_cast<size_t>(source_size) <= handle->size();
-    };
-
     auto queue_scatter = [&](SessionRangeReadRequest *entry,
                              const std::shared_ptr<BufferHandle> &handle,
                              bool from_prefetch_cache) {
@@ -1266,8 +1267,8 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
         std::vector<SessionRangeReadRequest *> miss_entries;
         miss_entries.reserve(entries.size());
         for (auto *entry : entries) {
-            std::shared_ptr<BufferHandle> cached_handle;
-            if (entry->replica.is_dfs_replica()) {
+            auto cached_handle = entry->prefetched_buffer;
+            if (!cached_handle && entry->replica.is_dfs_replica()) {
                 std::lock_guard<std::mutex> lock(session_mutex_);
                 auto prefetch_it = get_session_prefetch_cache_.find(entry->key);
                 if (prefetch_it != get_session_prefetch_cache_.end()) {
@@ -1281,7 +1282,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
             client_->ObserveDirectSessionCache(true);
             if (results[entry->original_idx] == 0) {
-                if (valid_source_handle(entry, cached_handle)) {
+                if (ValidSessionSourceHandle(entry, cached_handle)) {
                     ++prefetch_cache_hits;
                     queue_scatter(entry, cached_handle,
                                   /*from_prefetch_cache=*/true);
@@ -1704,7 +1705,7 @@ ErrorCode RealClient::execute_session_dfs_range_reads_batch(
             }
 
             auto handle = std::move(disk_temp_handles[di]);
-            if (!valid_source_handle(entry, handle)) {
+            if (!ValidSessionSourceHandle(entry, handle)) {
                 LOG(ERROR) << "DFS read buffer is smaller than the replica, "
                               "key: "
                            << key;
@@ -1894,6 +1895,22 @@ std::vector<std::vector<SessionRangeReadRequest *>>
 RealClient::PlanDfsReadChunks(
     const std::vector<SessionRangeReadRequest *> &entries,
     size_t chunk_limit_bytes, size_t &request_planned_bytes) {
+    // Only cache misses need a new staging allocation. Capture the owner now
+    // so cache eviction cannot turn a zero-budget hit into an unbounded read.
+    if (dfs_prefetch_arena_available()) {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        for (auto *entry : entries) {
+            if (!entry->replica.is_dfs_replica()) continue;
+            auto cached = get_session_prefetch_cache_.find(entry->key);
+            auto session = get_sessions_.find(entry->key);
+            if (cached != get_session_prefetch_cache_.end() &&
+                session != get_sessions_.end() &&
+                SameGetSessionSnapshot(entry->query_result, session->second) &&
+                ValidSessionSourceHandle(entry, cached->second.buffer_handle)) {
+                entry->prefetched_buffer = cached->second.buffer_handle;
+            }
+        }
+    }
     // Match the full-object layout used below: DFS objects read aligned_size
     // (including padding), with an alignment gap between staging slots.
     const size_t dfs_alignment =
@@ -1943,6 +1960,10 @@ RealClient::PlanDfsReadChunks(
         chunk_arena_size = 0;
     };
     for (auto *entry : entries) {
+        if (entry->prefetched_buffer) {
+            chunk.push_back(entry);
+            continue;
+        }
         size_t staging_size = 0;
         if (!get_staging_size(entry, &staging_size)) {
             flush_chunk();
