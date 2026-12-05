@@ -12,7 +12,7 @@
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 
 #include "common/client_buffer_allocation.h"
-#include "environ.h"
+#include "utils.h"
 
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -551,7 +551,7 @@ int allocateSlices(std::vector<Slice>& slices,
         // preadv path. The trailing padding is read but not scattered.
         const auto& desc = replica.get_dfs_descriptor();
         const uint64_t alignment =
-            Environ::Read("MOONCAKE_DFS_ALIGNMENT").value_or(4096);
+            GetEnvOr<uint64_t>("MOONCAKE_DFS_ALIGNMENT", 4096);
         const uint64_t slice_size =
             desc.aligned_size > 0
                 ? desc.aligned_size
