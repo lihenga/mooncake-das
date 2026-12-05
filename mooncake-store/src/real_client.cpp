@@ -7646,9 +7646,6 @@ RealClient::prepare_session_range_read_requests(
 
     const bool prefetch_cache_enabled = dfs_prefetch_arena_available();
     std::vector<std::shared_ptr<BufferHandle>> detached_prefetch_buffers;
-    if (prefetch_cache_enabled) {
-        detached_prefetch_buffers.reserve(keys.size());
-    }
     std::lock_guard<std::mutex> lock(session_mutex_);
     CollectOrphanedDfsPrefetchBuffers(
         prefetch_cache_enabled, context, detached_prefetch_buffers);
@@ -7684,8 +7681,7 @@ RealClient::prepare_session_range_read_requests(
                 if (source != "unknown") {
                     auto [record_it, inserted] =
                         get_session_access_records_.try_emplace(
-                            keys[i],
-                            GetSessionAccessRecord{source, false, 0, {}});
+                            keys[i], GetSessionAccessRecord{source, false, {}});
                     record_it->second.success = false;
                 }
             }
@@ -8243,13 +8239,8 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
 }
 
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
-    struct DirectAccessObservation {
-        std::string source;
-        bool success;
-        uint64_t bytes;
-    };
     const bool record_access = client_ && client_->MetricsEnabled();
-    std::vector<DirectAccessObservation> access_observations;
+    std::vector<GetSessionAccessRecord> access_observations;
     if (record_access) {
         access_observations.reserve(keys.size());
     }
@@ -8269,10 +8260,7 @@ int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
                 if (!ended_keys.insert(key).second) continue;
                 auto access_it = get_session_access_records_.find(key);
                 if (access_it != get_session_access_records_.end()) {
-                    const auto &record = access_it->second;
-                    access_observations.push_back(
-                        {record.source, record.success,
-                         record.success ? record.bytes : 0});
+                    access_observations.push_back(std::move(access_it->second));
                     get_session_access_records_.erase(access_it);
                 }
             }
@@ -8284,9 +8272,10 @@ int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
             }
         }
     }
-    for (const auto &observation : access_observations) {
-        client_->ObserveDirectAccess(observation.source, observation.success,
-                                     observation.bytes);
+    for (auto &observation : access_observations) {
+        client_->ObserveDirectAccess(
+            observation.source, observation.success,
+            observation.success ? observation.UniqueBytes() : 0);
     }
     return 0;
 }

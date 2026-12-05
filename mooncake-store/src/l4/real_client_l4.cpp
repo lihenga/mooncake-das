@@ -1062,7 +1062,7 @@ void RealClient::record_session_range_accesses(
                 auto [insert_it, inserted] =
                     get_session_access_records_.try_emplace(
                         keys[i], GetSessionAccessRecord{
-                                     context.access_sources[i], false, 0, {}});
+                                     context.access_sources[i], false, {}});
                 insert_it->second.success = false;
             }
             continue;
@@ -1080,7 +1080,7 @@ void RealClient::record_session_range_accesses(
         }
 
         auto [record_it, inserted] = get_session_access_records_.try_emplace(
-            keys[i], GetSessionAccessRecord{source, true, 0, {}});
+            keys[i], GetSessionAccessRecord{source, true, {}});
         auto &record = record_it->second;
         if (!inserted && record.source != source) {
             record.success = false;
@@ -1095,12 +1095,7 @@ void RealClient::record_session_range_accesses(
         record.success = record.success && range_success;
         if (range_success) {
             for (size_t j = 0; j < all_sizes[i].size(); ++j) {
-                const auto range =
-                    std::make_pair(static_cast<uint64_t>(all_src_offsets[i][j]),
-                                   static_cast<uint64_t>(all_sizes[i][j]));
-                if (record.ranges.insert(range).second) {
-                    record.bytes += all_sizes[i][j];
-                }
+                record.AddRange(all_src_offsets[i][j], all_sizes[i][j]);
             }
         }
     }
@@ -1875,7 +1870,9 @@ void RealClient::CollectOrphanedDfsPrefetchBuffers(
     std::vector<std::shared_ptr<BufferHandle>> &detached_prefetch_buffers) {
     // Retire orphaned prefetch buffers if an exceptional session path skipped
     // its normal cleanup.
-    if (prefetch_cache_enabled) {
+    if (prefetch_cache_enabled &&
+        session_prefetch_gc_schedule_.Due(std::chrono::steady_clock::now())) {
+        detached_prefetch_buffers.reserve(get_session_prefetch_cache_.size());
         for (auto it = get_session_prefetch_cache_.begin();
              it != get_session_prefetch_cache_.end();) {
             if (get_sessions_.find(it->first) == get_sessions_.end()) {

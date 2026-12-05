@@ -246,6 +246,25 @@ class ReadLayoutTest(unittest.TestCase):
         self.assertEqual(len(results[0]), 2)
         self.assertTrue(all(rc < 0 for rc in results[0]))
 
+    def test_prepared_layers_recheck_session_and_source_bounds(self):
+        reader = self.store.prepare_read_layouts([self.layout(self.keys, [0, 1], [])])
+        self.assertEqual(reader.read([[self.component(count=4)]]), [])
+        self.assertEqual(bytes(self.buffer)[:4], b"abcd")
+        self.assertEqual(bytes(self.buffer)[8:12], b"ijkl")
+        self.assertEqual(
+            reader.read([[self.component(base=self.base + 4, count=4, offset=4)]]),
+            [],
+        )
+        self.assertEqual(bytes(self.buffer)[:16], b"abcdefghijklmnop")
+        self.assertEqual(reader.stats(), [1, 1, 1])
+        self.assertTrue(
+            all(rc < 0 for rc in reader.read([[self.component(count=0, offset=9)]]))
+        )
+        self.assertEqual(self.store.batch_get_session_end(self.keys), 0)
+        self.assertTrue(
+            all(rc < 0 for rc in reader.read([[self.component(count=0, offset=0)]]))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

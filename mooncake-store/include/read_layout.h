@@ -45,4 +45,23 @@ class ReadLayoutDescriptor {
 std::vector<std::vector<int>> ReadIntoLayouts(
     PyClient& client,
     const std::vector<std::shared_ptr<ReadLayoutDescriptor>>& layouts);
+
+// Reuses immutable keys/rows and a bounded set of expanded range shapes across
+// layers. Sessions and destination allocations remain owned by the caller.
+class PreparedReadLayouts {
+   public:
+    PreparedReadLayouts(
+        std::shared_ptr<PyClient> client,
+        std::vector<std::shared_ptr<ReadLayoutDescriptor>> layouts);
+    ~PreparedReadLayouts();
+    // Empty means success; otherwise returns failed/short-read result codes.
+    // Backend session, lease and source-bound checks still run on every read.
+    std::vector<int> read(
+        const std::vector<std::vector<ReadLayoutComponent>>& components);
+    std::vector<size_t> stats() const;
+
+   private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 }  // namespace mooncake

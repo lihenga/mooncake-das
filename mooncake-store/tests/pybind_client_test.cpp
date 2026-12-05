@@ -36,6 +36,7 @@
 #include "ext/dfe_loader.h"
 #include "master_metric_manager.h"
 #include "read_plan.h"
+#include "read_layout.h"
 #include "runtime_log_config.h"
 #include "pinned_buffer_pool.h"
 #include "real_client.h"
@@ -4387,6 +4388,40 @@ TEST_F(RealClientTest, TestGetSessionLeaseExpiredDropsSession) {
 
     ASSERT_EQ(py_client_->unregister_buffer(src.data()), 0);
     ASSERT_EQ(py_client_->unregister_buffer(dst.data()), 0);
+}
+
+TEST_F(RealClientTest, PreparedLayoutRechecksLeaseAfterFirstLayer) {
+    ASSERT_NO_FATAL_FAILURE(StartMasterAndSetupClient());
+    const std::string key = "prepared_layer_lease";
+    ASSERT_EQ(py_client_->put(key, "abcdefgh"), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({key}), std::vector<int>{0});
+    unsigned char dst[8] = {};
+    ASSERT_EQ(py_client_->register_buffer(dst, sizeof(dst)), 0);
+    const auto base = reinterpret_cast<size_t>(dst);
+    auto layout = std::make_shared<ReadLayoutDescriptor>(
+        std::vector<std::string>{key}, std::vector<size_t>{0},
+        ReadKeyMapping::PER_ROW, std::vector<ReadLayoutComponent>{});
+    PreparedReadLayouts reader(py_client_, {layout});
+    EXPECT_TRUE(reader.read({{{base, 0, 4, 0}}}).empty());
+    EXPECT_EQ(std::string(reinterpret_cast<char*>(dst), 4), "abcd");
+    {
+        std::lock_guard lock(py_client_->session_mutex_);
+        const auto snapshot = py_client_->get_sessions_.at(key);
+        py_client_->get_sessions_.erase(key);
+        py_client_->get_sessions_.emplace(
+            key,
+            QueryResult(std::vector(snapshot.replicas),
+                        std::chrono::steady_clock::now(),
+                        snapshot.object_checksum, snapshot.resolved_tenant_id));
+    }
+    EXPECT_EQ(
+        reader.read({{{base + 4, 0, 4, 4}}}),
+        (std::vector<int>{toInt(ErrorCode::SESSION_RANGE_LEASE_EXPIRED)}));
+    EXPECT_EQ(dst[4], 0);
+    EXPECT_EQ(reader.read({{{base + 4, 0, 4, 4}}}),
+              (std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)}));
+    EXPECT_EQ(py_client_->batch_get_session_end({key}), 0);
+    EXPECT_EQ(py_client_->unregister_buffer(dst), 0);
 }
 
 TEST_F(RealClientTest, TestGetSessionRefreshRenewsLease) {

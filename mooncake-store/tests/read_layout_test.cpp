@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "read_layout.h"
+#include "l4/session_read_metadata.h"
 #include "dummy_client.h"
 
 #include <gtest/gtest.h>
 #include <climits>
+#include <functional>
+#include <future>
 #include <limits>
 #include <stdexcept>
 
@@ -16,11 +19,13 @@ struct LayoutBackend : DummyClient {
     bool short_read = false, short_results = false, extra_results = false;
     int failed_key_index = -1;
     std::vector<std::string> seen;
+    std::function<void()> before_read;
     std::vector<int> batch_get_into_multi_buffer_ranges(
         const std::vector<std::string>& keys,
         const std::vector<std::vector<void*>>& buffers,
         const std::vector<std::vector<size_t>>& sizes,
         const std::vector<std::vector<size_t>>& offsets) override {
+        if (before_read) before_read();
         ++calls;
         seen = keys;
         std::vector<int> result;
@@ -167,6 +172,134 @@ TEST(ReadLayout, ResultCountMismatchRaises) {
     backend.short_results = false;
     backend.extra_results = true;
     EXPECT_THROW(ReadIntoLayouts(backend, {layout}), std::runtime_error);
+}
+
+TEST(ReadLayout, PreparedReadsReuseShapesAndRefreshDestinations) {
+    unsigned char dst[64] = {};
+    const auto base = reinterpret_cast<size_t>(dst);
+    auto backend = std::make_shared<LayoutBackend>();
+    for (auto mapping :
+         {ReadKeyMapping::PER_ROW, ReadKeyMapping::PER_ROW_COMPONENT}) {
+        const bool packed = mapping == ReadKeyMapping::PER_ROW;
+        auto layout = std::make_shared<ReadLayoutDescriptor>(
+            packed ? std::vector<std::string>{"a", "a"}
+                   : std::vector<std::string>{"a", "b", "a", "b"},
+            std::vector<size_t>{2, 0}, mapping,
+            std::vector<ReadLayoutComponent>{});
+        PreparedReadLayouts reader(backend, {layout});
+        EXPECT_TRUE(
+            reader.read({{{base, 16, 2, 0}, {base + 2, 16, 2, 2}}}).empty());
+        EXPECT_TRUE(reader.read({{{base + 8, 16, 3, 4}, {base + 11, 16, 1, 7}}})
+                        .empty());
+        EXPECT_EQ(reader.stats(), (std::vector<size_t>{1, 1, 1}));
+        EXPECT_EQ(dst[8], 'a' + 4);
+        EXPECT_EQ(dst[11], (packed ? 'a' : 'b') + 7);
+        EXPECT_EQ(dst[40], 'a' + 4);
+        EXPECT_TRUE(reader.read({{}}).empty());
+        EXPECT_EQ(reader.stats(), (std::vector<size_t>{1, 1, 1}));
+    }
+}
+
+TEST(ReadLayout, PreparedReadsValidateEachLayerAndReturnErrors) {
+    unsigned char dst[8] = {};
+    const auto base = reinterpret_cast<size_t>(dst);
+    auto backend = std::make_shared<LayoutBackend>();
+    auto layout = std::make_shared<ReadLayoutDescriptor>(
+        std::vector<std::string>{"a"}, std::vector<size_t>{0},
+        ReadKeyMapping::PER_ROW, std::vector<ReadLayoutComponent>{});
+    PreparedReadLayouts reader(backend, {layout});
+    EXPECT_TRUE(reader.read({{{base, 0, 4, 0}}}).empty());
+    backend->failed_key_index = 0;
+    EXPECT_EQ(reader.read({{{base, 0, 4, 4}}}),
+              (std::vector<int>{toInt(ErrorCode::INVALID_PARAMS)}));
+    backend->failed_key_index = -1;
+    backend->short_read = true;
+    EXPECT_EQ(reader.read({{{base, 0, 4, 0}}}), (std::vector<int>{3}));
+    backend->short_read = false;
+    backend->short_results = true;
+    EXPECT_THROW(reader.read({{{base, 0, 4, 0}}}), std::runtime_error);
+    const int calls = backend->calls;
+    EXPECT_THROW(reader.read({{{0, 0, 4, 0}}}), std::invalid_argument);
+    EXPECT_THROW(reader.read({{{base, 0, size_t(INT_MAX) + 1, 0}}}),
+                 std::overflow_error);
+    EXPECT_THROW(reader.read({}), std::invalid_argument);
+    EXPECT_EQ(backend->calls, calls);
+}
+
+TEST(ReadLayout, PreparedRangeCacheIsBoundedAndOwnsClient) {
+    unsigned char dst[8] = {};
+    const auto base = reinterpret_cast<size_t>(dst);
+    auto backend = std::make_shared<LayoutBackend>();
+    std::weak_ptr<LayoutBackend> lifetime = backend;
+    auto layout = std::make_shared<ReadLayoutDescriptor>(
+        std::vector<std::string>{"a"}, std::vector<size_t>{0},
+        ReadKeyMapping::PER_ROW, std::vector<ReadLayoutComponent>{});
+    {
+        PreparedReadLayouts reader(backend, {layout});
+        backend.reset();
+        EXPECT_FALSE(lifetime.expired());
+        for (size_t n = 1; n <= 8; ++n)
+            EXPECT_TRUE(reader
+                            .read({std::vector<ReadLayoutComponent>(
+                                n, ReadLayoutComponent(base, 0, 0, 0))})
+                            .empty());
+        EXPECT_LE(reader.stats()[2], 4);
+    }
+    EXPECT_TRUE(lifetime.expired());
+}
+
+TEST(SessionReadMetadata, GcRunsPeriodicallyRatherThanEveryLayer) {
+    SessionPrefetchGcSchedule schedule;
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_TRUE(schedule.Due(now));
+    for (int layer = 1; layer <= 43; ++layer)
+        EXPECT_FALSE(schedule.Due(now + std::chrono::milliseconds(layer)));
+    EXPECT_TRUE(schedule.Due(now + std::chrono::seconds(1)));
+    EXPECT_FALSE(schedule.Due(now + std::chrono::seconds(1)));
+}
+
+TEST(ReadLayout, PreparedReadRejectsConcurrentReuseAndRecoversAfterException) {
+    unsigned char dst[8] = {};
+    const auto base = reinterpret_cast<size_t>(dst);
+    auto backend = std::make_shared<LayoutBackend>();
+    auto layout = std::make_shared<ReadLayoutDescriptor>(
+        std::vector<std::string>{"a"}, std::vector<size_t>{0},
+        ReadKeyMapping::PER_ROW, std::vector<ReadLayoutComponent>{});
+    PreparedReadLayouts reader(backend, {layout});
+    std::promise<void> entered, release;
+    auto ready = entered.get_future();
+    auto resume = release.get_future().share();
+    backend->before_read = [&] {
+        entered.set_value();
+        resume.wait();
+    };
+    auto first = std::async(std::launch::async,
+                            [&] { return reader.read({{{base, 0, 4, 0}}}); });
+    ready.wait();
+    EXPECT_THROW(reader.read({{{base, 0, 4, 4}}}), std::runtime_error);
+    release.set_value();
+    EXPECT_TRUE(first.get().empty());
+    backend->before_read = [] {
+        throw std::runtime_error("injected read failure");
+    };
+    EXPECT_THROW(reader.read({{{base, 0, 4, 4}}}), std::runtime_error);
+    backend->before_read = {};
+    EXPECT_TRUE(reader.read({{{base + 4, 0, 4, 4}}}).empty());
+    EXPECT_EQ(dst[4], 'a' + 4);
+}
+
+TEST(SessionReadMetadata, ExactRangesDeduplicateWithoutPerRangeNodes) {
+    SessionRangeAccessRecord record{"dfs", true, {}};
+    for (int repeat = 0; repeat < 10000; ++repeat) {
+        record.AddRange(0, 4);
+        record.AddRange(4, 4);
+    }
+    EXPECT_LT(record.ranges.size(), 80);
+    EXPECT_EQ(record.UniqueBytes(), 8);
+    record.AddRange(0, 8);  // Preserve the old exact-pair accounting semantics.
+    EXPECT_EQ(record.UniqueBytes(), 16);
+    for (size_t i = 0; i < 1000; ++i) record.AddRange(i * 8, 8);
+    EXPECT_EQ(record.UniqueBytes(), 8008);
 }
 }  // namespace
 }  // namespace mooncake

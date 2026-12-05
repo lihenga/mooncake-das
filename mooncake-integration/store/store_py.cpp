@@ -2240,6 +2240,14 @@ PYBIND11_MODULE(_store, m) {
         .def_readonly("rows", &ReadLayoutDescriptor::rows)
         .def_readonly("key_mapping", &ReadLayoutDescriptor::key_mapping)
         .def_readonly("components", &ReadLayoutDescriptor::components);
+
+    py::class_<mooncake::PreparedReadLayouts,
+               std::shared_ptr<mooncake::PreparedReadLayouts>>(
+        m, "PreparedReadLayouts")
+        .def("read", &mooncake::PreparedReadLayouts::read,
+             py::arg("components"), py::call_guard<py::gil_scoped_release>())
+        .def("stats", &mooncake::PreparedReadLayouts::stats,
+             py::call_guard<py::gil_scoped_release>());
     py::class_<mooncake::ReadPlan, std::shared_ptr<mooncake::ReadPlan>>(
         m, "ReadPlan", py::dynamic_attr())
         .def("run", &mooncake::ReadPlan::run, py::call_guard<py::gil_scoped_release>())
@@ -2554,6 +2562,7 @@ PYBIND11_MODULE(_store, m) {
                 features["dfs_prefetch"] = embedded;
                 features["read_plan"] = embedded;
                 features["read_layout"] = embedded;
+                features["prepared_read_layout"] = embedded;
                 features["service_metrics"] = true;
                 features["client_http_auto_port"] = true;
                 py::dict result;
@@ -3503,6 +3512,19 @@ PYBIND11_MODULE(_store, m) {
             "Get object data directly into multiple pre-allocated buffers for "
             "multiple "
             "keys")
+        .def(
+            "prepare_read_layouts",
+            [](MooncakeStorePyWrapper &self,
+               std::vector<std::shared_ptr<ReadLayoutDescriptor>> layouts) {
+                if (!self.is_client_initialized())
+                    throw std::runtime_error("Client is not initialized");
+                auto client = self.store_;
+                py::gil_scoped_release release;
+                return std::make_shared<mooncake::PreparedReadLayouts>(
+                    std::move(client), std::move(layouts));
+            },
+            py::arg("layouts"),
+            "Prepare reusable layer-wise layouts; caller owns active sessions.")
         .def(
             "batch_get_into_layouts",
             [](MooncakeStorePyWrapper &self,

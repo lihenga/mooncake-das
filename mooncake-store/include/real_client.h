@@ -27,6 +27,7 @@
 #include "mutex.h"
 #include "common/network.h"
 #include "pyclient.h"
+#include "l4/session_read_metadata.h"
 #include "nof/nof_runtime.h"
 #include "rpc_types.h"
 #include "ssd_prefetcher.h"
@@ -1397,12 +1398,7 @@ class RealClient : public PyClient {
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
-    struct GetSessionAccessRecord {
-        std::string source;
-        bool success{true};
-        uint64_t bytes{0};
-        std::set<std::pair<uint64_t, uint64_t>> ranges;
-    };
+    using GetSessionAccessRecord = SessionRangeAccessRecord;
     // One record per key/session. Bytes are accumulated across all range
     // calls (including every layer) and emitted when the session ends.
     std::unordered_map<std::string, GetSessionAccessRecord>
@@ -1414,6 +1410,7 @@ class RealClient : public PyClient {
     // get session's end.
     std::unordered_map<std::string, PrefetchedSessionBuffer>
         get_session_prefetch_cache_;
+    SessionPrefetchGcSchedule session_prefetch_gc_schedule_;
     std::atomic<bool> prefetch_arena_available_{false};
     size_t dfs_read_chunk_size_ = size_t{1} << 30;
     class DfsH2dStreamPool;

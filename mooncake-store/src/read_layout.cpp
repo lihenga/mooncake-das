@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -146,5 +148,149 @@ std::vector<std::vector<int>> ReadIntoLayouts(
         position = end;
     }
     return layout_results;
+}
+
+struct PreparedReadLayouts::Impl {
+    struct Ranges {
+        std::vector<std::string> keys;
+        std::vector<std::vector<void*>> addresses;
+        std::vector<std::vector<size_t>> sizes, offsets;
+    };
+    std::shared_ptr<PyClient> client;
+    std::vector<std::shared_ptr<ReadLayoutDescriptor>> layouts;
+    std::vector<std::pair<size_t, size_t>> row_bounds;
+    std::map<std::vector<size_t>, Ranges> shapes;
+    mutable std::mutex mutex;
+    size_t builds = 0, reuses = 0;
+
+    Impl(std::shared_ptr<PyClient> c,
+         std::vector<std::shared_ptr<ReadLayoutDescriptor>> l)
+        : client(std::move(c)), layouts(std::move(l)) {
+        if (!client) throw std::invalid_argument("null read client");
+        for (const auto& layout : layouts) {
+            if (!layout) throw std::invalid_argument("null read layout");
+            const auto bounds =
+                std::minmax_element(layout->rows.begin(), layout->rows.end());
+            row_bounds.emplace_back(layout->rows.empty() ? 0 : *bounds.first,
+                                    layout->rows.empty() ? 0 : *bounds.second);
+        }
+    }
+
+    std::vector<int> read(
+        const std::vector<std::vector<ReadLayoutComponent>>& components) {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock.owns_lock())
+            throw std::runtime_error("concurrent prepared layout read");
+        if (components.size() != layouts.size())
+            throw std::invalid_argument("read layout component count mismatch");
+        std::vector<size_t> signature;
+        size_t count = 0;
+        for (size_t i = 0; i < layouts.size(); ++i) {
+            const auto& layout = *layouts[i];
+            const auto& items = components[i];
+            signature.push_back(items.size());
+            if (items.empty()) continue;
+            const bool packed = layout.key_mapping == ReadKeyMapping::PER_ROW;
+            const size_t width = packed ? 1 : items.size();
+            if (layout.rows.size() > SIZE_MAX / width ||
+                layout.keys.size() != layout.rows.size() * width)
+                throw std::invalid_argument(
+                    "read layout key/row/component mismatch");
+            size_t bytes = 0;
+            for (const auto& item : items) {
+                bytes = packed ? CheckedAdd(bytes, item.byte_count)
+                               : item.byte_count;
+                if (bytes > size_t(std::numeric_limits<int>::max()))
+                    throw std::overflow_error(
+                        "read layout per-key size exceeds INT_MAX");
+                if (!layout.rows.empty()) {
+                    CheckedAddress(item, row_bounds[i].first);
+                    CheckedAddress(item, row_bounds[i].second);
+                }
+            }
+            count = CheckedAdd(count, layout.keys.size());
+        }
+        if (!count) return {};
+        auto found = shapes.find(signature);
+        const bool build = found == shapes.end();
+        if (build) {
+            // Bound metadata even if a caller supplies a different shape for
+            // every layer. Typical hybrid pools alternate between two shapes.
+            if (shapes.size() == 4) shapes.erase(shapes.begin());
+            // Build off-map: allocation failure must not cache partial ranges.
+            Ranges fresh;
+            fresh.keys.reserve(count);
+            fresh.addresses.reserve(count);
+            fresh.sizes.reserve(count);
+            fresh.offsets.reserve(count);
+            for (size_t i = 0; i < layouts.size(); ++i) {
+                const auto& layout = *layouts[i];
+                const auto& items = components[i];
+                if (items.empty()) continue;
+                fresh.keys.insert(fresh.keys.end(), layout.keys.begin(),
+                                  layout.keys.end());
+                const size_t width =
+                    layout.key_mapping == ReadKeyMapping::PER_ROW ? items.size()
+                                                                  : 1;
+                for (size_t k = 0; k < layout.keys.size(); ++k) {
+                    fresh.addresses.emplace_back(width);
+                    fresh.sizes.emplace_back(width);
+                    fresh.offsets.emplace_back(width);
+                }
+            }
+            found = shapes.emplace(signature, std::move(fresh)).first;
+            ++builds;
+        } else {
+            ++reuses;
+        }
+        auto& ranges = found->second;
+        size_t key = 0;
+        for (size_t i = 0; i < layouts.size(); ++i) {
+            const auto& layout = *layouts[i];
+            const auto& items = components[i];
+            if (items.empty()) continue;
+            const bool packed = layout.key_mapping == ReadKeyMapping::PER_ROW;
+            for (size_t row : layout.rows) {
+                size_t component = 0;
+                for (const auto& item : items) {
+                    ranges.addresses[key][component] = reinterpret_cast<void*>(
+                        item.destination_base + row * item.destination_stride);
+                    ranges.sizes[key][component] = item.byte_count;
+                    ranges.offsets[key][component] = item.source_offset;
+                    if (packed)
+                        ++component;
+                    else
+                        ++key;
+                }
+                if (packed) ++key;
+            }
+        }
+        const auto results = client->batch_get_into_multi_buffer_ranges(
+            ranges.keys, ranges.addresses, ranges.sizes, ranges.offsets);
+        if (results.size() != count)
+            throw std::runtime_error("read layout result count mismatch");
+        std::vector<int> failures;
+        for (size_t k = 0; k < results.size(); ++k) {
+            size_t expected = 0;
+            for (size_t bytes : ranges.sizes[k]) expected += bytes;
+            if (results[k] < 0 || size_t(results[k]) != expected)
+                failures.push_back(results[k]);
+        }
+        return failures;
+    }
+};
+
+PreparedReadLayouts::PreparedReadLayouts(
+    std::shared_ptr<PyClient> client,
+    std::vector<std::shared_ptr<ReadLayoutDescriptor>> layouts)
+    : impl_(std::make_unique<Impl>(std::move(client), std::move(layouts))) {}
+PreparedReadLayouts::~PreparedReadLayouts() = default;
+std::vector<int> PreparedReadLayouts::read(
+    const std::vector<std::vector<ReadLayoutComponent>>& components) {
+    return impl_->read(components);
+}
+std::vector<size_t> PreparedReadLayouts::stats() const {
+    std::lock_guard lock(impl_->mutex);
+    return {impl_->builds, impl_->reuses, impl_->shapes.size()};
 }
 }  // namespace mooncake
