@@ -12126,9 +12126,20 @@ route::ObjectRoute::LiftDecoder MasterService::MakeLiftDecoder() {
         if (meta.object_checksum.has_value()) {
             metadata.MutablePart(0).SetChecksum(*meta.object_checksum);
         }
-        // Charge an approximate byte cost for occupancy accounting.
-        size_t bytes = 256 + metadata.user_key.size() + metadata.group_id.size();
-        for (const auto& r : metadata.GetAllReplicas()) bytes += 64;
+        // Charge the same real-footprint cost AccountResident uses, so a lifted
+        // entry is accounted identically to a published one and the byte
+        // watermark fires at the right RSS. (The lift path charges here and
+        // resident_bytes_ is bumped by the caller; AccountResident is NOT
+        // called for lifts.) Keep this in sync with AccountResident in
+        // object_route.h.
+        size_t bytes = sizeof(route::KeySlot) + sizeof(route::KeySlot::Record) + 64;
+        bytes += metadata.user_key.size();
+        bytes += metadata.group_id.size();
+        bytes += metadata.session_id.size();
+        for (const auto& r : metadata.GetAllReplicas()) {
+            (void)r;
+            bytes += sizeof(Replica) + 128;
+        }
         return bytes;
     };
 }

@@ -262,6 +262,12 @@ if(STORE_USE_ROCKSDB)
   add_store_test(metadata_backing_test metadata_backing_test.cpp)
   target_compile_definitions(metadata_backing_test
                              PRIVATE MOONCAKE_ROCKSDB_METADATA_CACHE=1)
+  # ObjectRoute-level mem+rocksdb tests: publish -> persist -> evict (drop
+  # record, keep rocksdb, erase slot) -> lift-back round trip. Requires rocksdb
+  # for the real backing store + lift path.
+  add_store_test(object_route_backing_test object_route_backing_test.cpp)
+  target_compile_definitions(object_route_backing_test
+                             PRIVATE MOONCAKE_ROCKSDB_METADATA_CACHE=1)
 endif()
 add_store_test(heap_optional_test heap_optional_test.cpp)
 add_store_test(dynamic_replication_controller_test

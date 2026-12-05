@@ -160,6 +160,18 @@ class Namespace final : private route::RouteObserver {
         if (backing_ != nullptr && persist_callback_ && guard.has_object()) {
             persist_callback_(guard.key(), guard.metadata());
         }
+        // PoC: bound resident memory. PublishLocked only charged
+        // resident_bytes_ (under the slot lock, before the guard was handed
+        // out, so it could not evict the object being published). This is the
+        // first point the object is releasable, so the eviction sweep runs
+        // here — after the persist, and before the guard's handle is dropped.
+        // The releasing guard still holds a SlotHandle on this key, so its
+        // state_ has a handle bit set; MaybeEvict's victim scan skips any slot
+        // with an outstanding handle and so never drops the object just
+        // released (or any a cursor/guard still holds).
+        if (backing_ != nullptr) {
+            objects.MaybeEvict();
+        }
         // A key with no object may be dropped once this guard lets go, or
         // published again, so whatever is kept on it must be back to its
         // initial value by now.

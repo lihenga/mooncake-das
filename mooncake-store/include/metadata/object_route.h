@@ -177,6 +177,13 @@ class KeySlot {
     // holds an object; the map's own entry is not a holder. Exactly 1 means a
     // sole holder and no object, so that holder's release drops the slot.
     std::atomic<uint32_t> state_{0};
+
+    // PoC: LRU hook + last-access stamp for the resident eviction list. The
+    // route's resident_lru_ orders slots by recency; MaybeEvict pops the front
+    // (coldest). last_access_ is read under the slot lock and bumped on every
+    // touch; it is a tie-breaker only, the list order is authoritative.
+    ListHook lru_hook_;
+    std::chrono::steady_clock::time_point last_access_{};
     mutable std::shared_mutex mutex_;
     std::optional<Record> record_;
     SlotOwnerState owner_;
@@ -194,6 +201,15 @@ class KeySlot {
     using EvictionList = boost::intrusive::list<
         KeySlot, boost::intrusive::member_hook<KeySlot, ListHook,
                                                &KeySlot::eviction_hook_>>;
+    // The resident-LRU list binds to lru_hook_, a SEPARATE hook from
+    // eviction_hook_: a slot is filed in the lease eviction index (via
+    // eviction_hook_) AND ordered by recency in resident_lru_ (via lru_hook_)
+    // at the same time, so the two lists must not share a hook. A safe_link
+    // hook asserts it is unlinked when destroyed, and the list unlinks what it
+    // still holds on clear/destroy.
+    using ResidentLruList = boost::intrusive::list<
+        KeySlot, boost::intrusive::member_hook<KeySlot, ListHook,
+                                               &KeySlot::lru_hook_>>;
 };
 
 // Each slot is built in its map node and stays there while the map grows, so a
@@ -351,6 +367,16 @@ class Guard {
     // publication of the key with nothing in between. A key that holds no
     // object aborts in every build.
     void TearDown() const
+        requires kWrite;
+
+    // PoC: drops the in-memory record like TearDown, but KEEPS the backing
+    // (rocksdb) copy — the eviction path. Group membership and the resident-LRU
+    // link go; the record is reset; resident counters are credited. The
+    // backing copy survives so a later read lifts the key back. Used only by
+    // MaybeEvict (via MakeEvictionGuard), which relies on this guard's release
+    // to then Unfile the eviction index, unlist in-flight work, and erase the
+    // now-empty slot from the map. A key that holds no object aborts.
+    void Evict() const
         requires kWrite;
 
     // The owner's per-slot state and the slot its lists link, for the
@@ -522,6 +548,13 @@ class ObjectRoute {
     // shared lease.
     void RebuildGroupState();
 
+    // Bounds resident memory after a publish/lift: if resident occupancy is
+    // over a high watermark, drops LRU-cold records (memory-only teardown; the
+    // backing copy stays) until under the low watermark. No-op when no budget is
+    // configured, and bounded by max_evict_per_sweep. Called by the owner
+    // (Namespace::OnWriteRelease) and the lift path, NOT under a stripe lock.
+    void MaybeEvict() const;
+
    private:
     template <LockMode>
     friend class Guard;
@@ -558,6 +591,12 @@ class ObjectRoute {
         assert(cursor_stripes_ == 0 &&
                "route access from inside an object cursor");
     }
+    // Reentrancy guard for MaybeEvict: an evicting WriteGuard's release calls
+    // OnWriteRelease -> objects.MaybeEvict() again. The nested sweep is skipped
+    // because the outer loop already re-reads the counters each iteration and
+    // drives both down to the low watermark in one bounded pass. Mirrors the
+    // cursor_stripes_ pattern (per-thread, no cross-thread coordination).
+    static inline thread_local bool in_eviction_ = false;
 
     RouteObserver* const observer_;
     const bool report_reads_;
@@ -590,6 +629,20 @@ class ObjectRoute {
     mutable std::atomic<size_t> resident_bytes_{0};
     mutable std::atomic<size_t> resident_entries_{0};
 
+    // LRU ordering of resident slots, front = coldest (eviction victim). A slot
+    // is linked while it holds a record and unlinked on teardown/eviction. The
+    // list is guarded by resident_lru_mutex_ (a per-route lock, NOT the stripe
+    // locks, since the list spans all 1024 stripes). Touch/erase take
+    // resident_lru_mutex_ briefly; lock order is stripe-lock or slot-mutex ->
+    // resident_lru_mutex_. MaybeEvict takes resident_lru_mutex_ first (no
+    // stripe/slot lock held at its entry) to pick a victim, then drops it before
+    // taking the stripe lock to evict, re-checking under the stripe lock.
+    // mutable: read-through cache mutates recency on a const Read.
+    mutable std::mutex resident_lru_mutex_;
+    // ResidentLruList binds to lru_hook_ (separate from eviction_hook_, which
+    // the lease eviction index owns); both may link a slot at once.
+    mutable KeySlot::ResidentLruList resident_lru_;
+
     // The injected lift decoder (set via set_lift_decoder).
     LiftDecoder lift_decoder_;
 
@@ -610,15 +663,29 @@ class ObjectRoute {
     // outstanding guard). const because it runs from the const MaybeEvict path.
     void TearDownResidentOnlyLocked(KeySlot& slot) const;
 
+    // PoC: build a WriteGuard on `slot` already marked handed-out, so its
+    // release reports to the observer (Namespace::OnWriteRelease), which
+    // Unfiles the eviction index, unlists in-flight work, and — via
+    // SlotHandle::reset — erases the now-empty slot from the map. MaybeEvict
+    // uses this instead of calling TearDownResidentOnlyLocked directly, so the
+    // owner-state cleanup that the shipped guard-release flow already
+    // implements runs for the eviction path too (otherwise the evicted slot
+    // would stay linked in the eviction index / in-flight list and could never
+    // be erased, leaking one KeySlot + its key per evicted entry). const with
+    // a const_cast to the non-const WriteGuard ctor: MaybeEvict is const, but
+    // eviction mutates only mutable state (resident_bytes_/entries_/lru), the
+    // same state TearDownResidentOnlyLocked already mutates as a const method.
+    [[nodiscard]] WriteGuard MakeEvictionGuard(SlotHandle slot) const;
+
     // Account a resident entry (after publish/lift) or credit one (after
     // teardown/evict). Cheap atomic updates.
     void AccountResident(const KeySlot& slot) const;
     void AccountFreed(const KeySlot& slot) const;
 
-    // After a publish/lift, if resident memory exceeds a high watermark, drop
-    // LRU-tail records (memory-only teardown) until under the low watermark.
-    // No-op when no budget is configured. Bounded by max_evict_per_sweep.
-    void MaybeEvict() const;
+    // Move `slot` to the back of resident_lru_ (most-recently-used) and stamp
+    // its last_access_. Called under the slot's stripe lock on publish, lift,
+    // and read. No-op when the slot has no backing (no LRU maintained).
+    void TouchResidentLocked(KeySlot& slot) const;
 };
 
 // --- Guard ------------------------------------------------------------------
@@ -661,6 +728,34 @@ void Guard<kMode>::TearDown() const
         LOG(FATAL) << "TearDown on key " << key() << ", which holds no object";
     }
     route_->TearDownLocked(*slot_);
+}
+
+template <LockMode kMode>
+void Guard<kMode>::Evict() const
+    requires kWrite
+{
+    if (!has_object()) {
+        LOG(FATAL) << "Evict on key " << key() << ", which holds no object";
+    }
+    // Memory-only teardown: clear the record, drop group membership, unlink
+    // the resident LRU hook, credit resident counters — but KEEP the backing
+    // (rocksdb) copy. The guard's release (MakeEvictionGuard handed it out)
+    // then runs OnWriteRelease, whose OnWrite(SyncInFlight) Unfiles the
+    // eviction index and unlists in-flight work for the now-empty key, and
+    // whose SlotHandle::reset erases the slot from the map.
+    route_->TearDownResidentOnlyLocked(*slot_);
+}
+
+inline route::WriteGuard ObjectRoute::MakeEvictionGuard(
+    SlotHandle slot) const {
+    // const_cast: MaybeEvict is const, but the WriteGuard ctor wants
+    // ObjectRoute*. Eviction mutates only mutable resident state, the same
+    // state TearDownResidentOnlyLocked already mutates as a const method.
+    WriteGuard guard(const_cast<ObjectRoute*>(this), std::move(slot));
+    // Mark handed-out so ~Guard calls observer_->OnWriteRelease. ObjectRoute is
+    // a friend of Guard, so it can write the private flag directly.
+    guard.handed_out_ = true;
+    return guard;
 }
 
 // --- ObjectRoute::Cursor ----------------------------------------------------
@@ -866,6 +961,13 @@ inline SlotHandle ObjectRoute::FindSlot(std::string_view key) const {
         std::shared_lock<std::shared_mutex> lock(stripe.lock);
         const auto it = stripe.slots.find(key);
         if (it != stripe.slots.end()) {
+            // PoC: a resident hit promotes the slot to most-recently-used so
+            // hot keys survive eviction. The LRU list is guarded by the stripe
+            // lock, which we hold here; touch only when backing is configured
+            // (no LRU is maintained otherwise).
+            if (backing_ != nullptr && it->second.record_.has_value()) {
+                TouchResidentLocked(it->second);
+            }
             return SlotHandle(stripe, it->second);
         }
     }
@@ -930,11 +1032,15 @@ Generation ObjectRoute::PublishLocked(KeySlot& slot, Args&&... metadata_args) {
         metadata.lease_ = std::move(lease);
     }
     object_count_.fetch_add(1, std::memory_order_relaxed);
-    // PoC: charge resident occupancy for the new publication. MaybeEvict is
-    // invoked by the caller's write-release path (Namespace::OnWriteRelease),
-    // not here (PublishLocked runs under the slot lock, before the guard is
-    // handed out, so evicting now could drop the object being published).
+    // PoC: charge resident occupancy for the new publication and mark it the
+    // most-recently-used. MaybeEvict is invoked by the caller's write-release
+    // path (Namespace::OnWriteRelease), not here (PublishLocked runs under the
+    // slot lock, before the guard is handed out, so evicting now could drop the
+    // object being published).
     AccountResident(slot);
+    if (backing_ != nullptr) {
+        TouchResidentLocked(slot);
+    }
     return generation;
 }
 
@@ -947,6 +1053,14 @@ inline void ObjectRoute::TearDownLocked(KeySlot& slot) {
     // teardown sees has_object()==false, so OnWriteRelease's persist is skipped.
     if (backing_ != nullptr) {
         backing_->Erase(tenant_id_, slot.key());
+        // Unlink from the resident LRU before the record goes; the slot may be
+        // re-published, in which case PublishLocked will re-link it.
+        if (slot.lru_hook_.is_linked()) {
+            std::lock_guard<std::mutex> lk(resident_lru_mutex_);
+            if (slot.lru_hook_.is_linked()) {
+                resident_lru_.erase(resident_lru_.iterator_to(slot));
+            }
+        }
     }
     AccountFreed(slot);
     slot.record_.reset();
@@ -984,8 +1098,16 @@ inline SlotHandle ObjectRoute::LiftFromBacking(std::string_view key) const {
     }
     resident_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     resident_entries_.fetch_add(1, std::memory_order_relaxed);
+    // Take a handle BEFORE releasing the stripe lock so the slot stays in the
+    // map and is not evicted underneath us. Then drop the stripe lock and run
+    // the eviction sweep: MaybeEvict takes stripe locks itself, so calling it
+    // while holding one would self-deadlock on std::shared_mutex. The handle
+    // pins this slot (state_ has a handle bit), so it is never chosen as a
+    // victim.
+    SlotHandle handle(stripe, slot);
+    wl.unlock();
     MaybeEvict();
-    return SlotHandle(stripe, slot);
+    return handle;
 }
 
 inline size_t ObjectRoute::PublishLiftedLocked(KeySlot& slot,
@@ -1019,6 +1141,7 @@ inline size_t ObjectRoute::PublishLiftedLocked(KeySlot& slot,
         metadata.lease_ = std::move(lease);
     }
     object_count_.fetch_add(1, std::memory_order_relaxed);
+    TouchResidentLocked(slot);  // mark most-recently-used
     return bytes;
 }
 
@@ -1028,6 +1151,13 @@ inline void ObjectRoute::TearDownResidentOnlyLocked(KeySlot& slot) const {
     if (!group_id.empty()) {
         (void)groups_.RemoveMember(group_id, slot.key());
     }
+    // Unlink from the resident LRU before the record goes.
+    if (slot.lru_hook_.is_linked()) {
+        std::lock_guard<std::mutex> lk(resident_lru_mutex_);
+        if (slot.lru_hook_.is_linked()) {
+            resident_lru_.erase(resident_lru_.iterator_to(slot));
+        }
+    }
     AccountFreed(slot);
     slot.record_.reset();
     slot.state_.fetch_and(~KeySlot::kOccupied, std::memory_order_relaxed);
@@ -1036,12 +1166,27 @@ inline void ObjectRoute::TearDownResidentOnlyLocked(KeySlot& slot) const {
 
 inline void ObjectRoute::AccountResident(const KeySlot& slot) const {
     if (!slot.record_.has_value()) return;
-    // Charge the serialized payload size + a fixed per-slot overhead estimate.
+    // Charge the REAL resident footprint so the byte watermark fires at the
+    // right RSS, not ~4x late. The fixed overhead is the KeySlot shell itself
+    // (shared_mutex + 3 intrusive hooks + optional scaffolding + SlotOwnerState,
+    // ~sizeof(KeySlot)) plus the Record (ObjectMetadata + ObjectState) and the
+    // unordered_map node that files the key (one std::string key + node/bucket
+    // pointers). On top of the fixed shell, charge the variable content: the
+    // user_key, group_id, and each Replica (a Replica holds a variant whose
+    // DFS/disk arm carries a std::string file_path, so ~the path + overhead).
+    // The previous 256-byte estimate was ~4x too low, so eviction never fired
+    // until ~4.7M keys even as RSS hit 7+ GB.
     const auto& meta = slot.record_->metadata;
-    size_t bytes = 256;  // fixed overhead (KeySlot, state, hooks, map node)
+    size_t bytes = sizeof(KeySlot);            // shell: mutex, hooks, owner
+    bytes += sizeof(KeySlot::Record);          // generation + ObjectMetadata + ObjectState
+    bytes += 64;                               // unordered_map node + bucket amortized
     bytes += meta.user_key.size();
     bytes += meta.group_id.size();
-    for (const auto& r : meta.GetAllReplicas()) bytes += 64;  // ~per-replica
+    bytes += meta.session_id.size();
+    for (const auto& r : meta.GetAllReplicas()) {
+        (void)r;
+        bytes += sizeof(Replica) + 128;        // Replica shell + descriptor/path
+    }
     resident_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     resident_entries_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1049,12 +1194,32 @@ inline void ObjectRoute::AccountResident(const KeySlot& slot) const {
 inline void ObjectRoute::AccountFreed(const KeySlot& slot) const {
     if (!slot.record_.has_value()) return;
     const auto& meta = slot.record_->metadata;
-    size_t bytes = 256;
+    size_t bytes = sizeof(KeySlot);
+    bytes += sizeof(KeySlot::Record);
+    bytes += 64;
     bytes += meta.user_key.size();
     bytes += meta.group_id.size();
-    for (const auto& r : meta.GetAllReplicas()) bytes += 64;
+    bytes += meta.session_id.size();
+    for (const auto& r : meta.GetAllReplicas()) {
+        (void)r;
+        bytes += sizeof(Replica) + 128;
+    }
     resident_bytes_.fetch_sub(bytes, std::memory_order_relaxed);
     resident_entries_.fetch_sub(1, std::memory_order_relaxed);
+}
+
+inline void ObjectRoute::TouchResidentLocked(KeySlot& slot) const {
+    // Caller holds the slot's stripe lock (FindSlot) or slot mutex (Publish).
+    // Lock order: stripe/slot -> resident_lru_mutex_. Move-to-back makes the
+    // slot the most recently used; the list front is the coldest (victim).
+    // Relinking is O(1) under the brief LRU lock. last_access_ is a diagnostic
+    // tie-breaker only.
+    slot.last_access_ = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(resident_lru_mutex_);
+    if (slot.lru_hook_.is_linked()) {
+        resident_lru_.erase(resident_lru_.iterator_to(slot));
+    }
+    resident_lru_.push_back(slot);
 }
 
 inline void ObjectRoute::MaybeEvict() const {
@@ -1063,6 +1228,17 @@ inline void ObjectRoute::MaybeEvict() const {
     const size_t hi_keys = cache_config_.high_watermark_keys;
     const size_t lo_keys = cache_config_.low_watermark_keys;
     if (hi_bytes == 0 && hi_keys == 0) return;  // no budget configured
+    // Reentrancy: an evicting guard's release calls OnWriteRelease, which calls
+    // MaybeEvict again. The outer loop already re-reads the counters each
+    // iteration and drives both down to the low watermark, so the nested sweep
+    // would do no useful work — skip it (and avoid unbounded recursion).
+    if (in_eviction_) return;
+    struct EvictionScope {
+        bool& flag;
+        explicit EvictionScope(bool& f) : flag(f) { flag = true; }
+        ~EvictionScope() { flag = false; }
+    };
+    EvictionScope scope(in_eviction_);
 
     size_t evicted = 0;
     const size_t max_evict = cache_config_.max_evict_per_sweep;
@@ -1078,34 +1254,79 @@ inline void ObjectRoute::MaybeEvict() const {
                                cur_keys <= lo_keys;
         if (bytes_done && keys_done) break;            // drove down to low
 
-        // Find a victim: the first slot whose handle refcount is 1 (only the
-        // map holds it) and that carries an object. A simple linear scan of
-        // stripes from the tail; for the PoC this is acceptable. The slot is
-        // dropped from its map under that stripe's exclusive lock.
+        // Pick the coldest evictable resident slot under the LRU lock alone. We
+        // read only each slot's state_ (atomic) to decide evictability; the
+        // record itself is re-checked under the stripe lock below. No stripe or
+        // slot lock is held here, so the lock order is resident_lru_mutex_ ->
+        // stripe lock (the reverse of TouchResidentLocked's stripe -> lru), and
+        // we drop the LRU lock before taking the stripe lock to evict.
+        //
+        // Skip slots with work in flight (a primary write, replication,
+        // offloading or promotion task): evicting one drops its ObjectState and
+        // the task's handle into it, a use-after-free (design §13). The owner's
+        // in_flight_listed flag is a cheap unlocked proxy; the authoritative
+        // HasWorkInFlight() recheck runs under the stripe lock below.
         KeySlot* victim = nullptr;
-        Stripe* victim_stripe = nullptr;
-        for (size_t i = 0; i < kStripeCount && victim == nullptr; ++i) {
-            std::unique_lock<std::shared_mutex> wl(stripes_[i].lock);
-            for (auto it = stripes_[i].slots.begin();
-                 it != stripes_[i].slots.end(); ++it) {
-                KeySlot& slot = it->second;
+        {
+            std::lock_guard<std::mutex> lk(resident_lru_mutex_);
+            for (auto it = resident_lru_.begin(); it != resident_lru_.end(); ++it) {
+                KeySlot& slot = *it;
                 if (!slot.record_.has_value()) continue;
-                // refcount: state_ holds handle count + kOccupied. Sole holder
-                // and occupied => (count == 1 + kOccupied-bit) i.e. exactly 1
-                // handle bit besides occupied. A cursor/guard holding it would
-                // make count >= 2 + occupied.
                 const uint32_t st = slot.state_.load(std::memory_order_relaxed);
-                const uint32_t handles = st & ~KeySlot::kOccupied;
-                if (handles == 0) {  // only the map entry; no handle
-                    victim = &slot;
-                    victim_stripe = &stripes_[i];
-                    break;
-                }
+                if ((st & ~KeySlot::kOccupied) != 0) continue;  // pinned
+                if (slot.owner_.in_flight_listed) continue;     // work in flight
+                victim = &slot;
+                break;
             }
         }
-        if (victim == nullptr) break;  // everything pinned; stop
-        std::unique_lock<std::shared_mutex> wl(victim_stripe->lock);
-        TearDownResidentOnlyLocked(*victim);
+        if (victim == nullptr) break;  // everything resident is pinned/busy; stop
+
+        // Take the victim's stripe lock and recheck evictability under it. A
+        // guard may have grabbed the slot since the unlocked scan; if so, skip
+        // it (it stays linked; a later sweep retries).
+        Stripe& victim_stripe = StripeOf(victim->key());
+        std::unique_lock<std::shared_mutex> wl(victim_stripe.lock);
+        if (!victim->record_.has_value()) continue;
+        if ((victim->state_.load(std::memory_order_relaxed) &
+             ~KeySlot::kOccupied) != 0) {
+            continue;  // now pinned; skip
+        }
+        // Evict via a WriteGuard so its release runs the normal owner cleanup
+        // (OnWriteRelease -> OnWrite Unfiles the eviction index, SyncInFlight
+        // unlists in-flight work) AND SlotHandle::reset erases the now-empty
+        // slot from the map. Evict()'s memory-only teardown keeps the rocksdb
+        // copy. We CANNOT call FindSlot here (it would lift from backing and
+        // recurse MaybeEvict); the victim is already resident, so build a
+        // SlotHandle directly. The stripe lock MUST be dropped before the guard
+        // is released: SlotHandle::reset re-takes the (non-recursive) stripe
+        // lock to erase. Mirrors LiftFromBacking's wl.unlock() before MaybeEvict.
+        SlotHandle handle(victim_stripe, *victim);
+        wl.unlock();
+        {
+            WriteGuard guard = MakeEvictionGuard(std::move(handle));
+            // The guard now holds the slot's exclusive lock. Authoritative
+            // in-flight recheck HERE (under the slot lock, the only lock that
+            // guards ObjectState): a primary write or background task may have
+            // started since the unlocked scan. Evicting a key with work in
+            // flight loses its ObjectState out from under the task — a
+            // use-after-free (design §13). Clear handed_out_ so the guard's
+            // release skips OnWriteRelease (the object is unchanged, so there
+            // is nothing to Unfile/persist/erase) and just drops the lock +
+            // handle; the slot stays resident and a later sweep retries.
+            if (guard.has_object() &&
+                guard.state().HasWorkInFlight()) {
+                guard.handed_out_ = false;
+                continue;
+            }
+            guard.Evict();  // TearDownResidentOnlyLocked: record reset, LRU
+                            // unlinked, counters credited, rocksdb KEPT. The
+                            // guard's SlotHandle pins this slot, so a re-entrant
+                            // MaybeEvict (suppressed above) or a racing sweep
+                            // cannot pick it.
+            // ~WriteGuard: OnWriteRelease under the slot lock (Unfile, unlist,
+            // persist skipped since has_object()==false), then lock_ released,
+            // then SlotHandle::reset erases the empty slot from the map.
+        }
         ++evicted;
     }
 }
