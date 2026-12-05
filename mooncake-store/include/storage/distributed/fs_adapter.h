@@ -316,7 +316,9 @@ class FileSystemAdapter {
         ::close(fd);
         if (rc != 0) {
             errno = saved_errno;
-            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            return tl::make_unexpected(saved_errno == EROFS
+                                           ? ErrorCode::DFS_READ_ONLY
+                                           : ErrorCode::FILE_WRITE_FAIL);
         }
         return {};
     }

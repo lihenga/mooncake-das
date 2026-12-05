@@ -462,6 +462,7 @@ enum class ErrorCode : int32_t {
     DFS_BATCH_GET_TIMEOUT = -1607,    ///< DFS BatchGet exceeded its deadline.
     DFS_BATCH_GET_ADMISSION_TIMEOUT =
         -1608,  ///< Timed out waiting for DFS BatchGet in-flight capacity.
+    DFS_READ_ONLY = -1609,  ///< DFS filesystem returned EROFS.
     TENANT_QUOTA_EXCEEDED = -1700,  ///< Tenant memory quota exceeded.
     TENANT_NOT_REGISTERED = -1701,  ///< Tenant has no quota policy.
     TENANT_NOT_EMPTY = -1702,       ///< Tenant still owns objects or quota.

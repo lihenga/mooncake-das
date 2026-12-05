@@ -250,7 +250,8 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::ProbeWrite() {
         LOG(WARNING) << "Failed to create DFS write-probe directory "
                      << probe_directory << ", errno=" << error
                      << ", error=" << std::strerror(error);
-        return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+        return tl::make_unexpected(error == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_OPEN_FAIL);
     }
     // Use a new path each round: deleting the previous file first could free
     // just enough space for the probe to pass on an otherwise full filesystem.
