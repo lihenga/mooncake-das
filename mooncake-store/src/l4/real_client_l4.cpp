@@ -579,6 +579,51 @@ class RealClient::DfsAsyncScatterContext {
     size_t h2d_kernel_batches_ = 0;
 };
 
+std::vector<size_t> RealClient::scatter_host_to_maybe_device_batch(
+    const std::vector<void *> &destinations,
+    const std::vector<const void *> &sources,
+    const std::vector<size_t> &sizes,
+    const std::vector<size_t> &result_indices) {
+    if (destinations.size() != sources.size() ||
+        destinations.size() != sizes.size() ||
+        destinations.size() != result_indices.size()) {
+        LOG(ERROR) << "Mismatched batched scatter operation vectors";
+        return result_indices;
+    }
+    if (destinations.empty()) return {};
+    if (!dfs_h2d_stream_pool_) {
+        std::vector<size_t> failed;
+        for (size_t i = 0; i < destinations.size(); ++i) {
+            if (!scatter_host_to_maybe_device(
+                    destinations[i], sources[i], sizes[i],
+                    "batched disk scatter")) {
+                failed.push_back(result_indices[i]);
+            }
+        }
+        std::sort(failed.begin(), failed.end());
+        failed.erase(std::unique(failed.begin(), failed.end()), failed.end());
+        return failed;
+    }
+
+    DfsAsyncScatterContext context(*this, *dfs_h2d_stream_pool_, false);
+    for (size_t i = 0; i < destinations.size(); ++i) {
+        context.AddCopy(destinations[i], sources[i], nullptr, sizes[i],
+                        result_indices[i]);
+    }
+    context.Submit();
+    context.Synchronize();
+
+    std::vector<size_t> failed;
+    for (size_t i = 0; i < destinations.size(); ++i) {
+        if (context.EntryFailed(result_indices[i])) {
+            failed.push_back(result_indices[i]);
+        }
+    }
+    std::sort(failed.begin(), failed.end());
+    failed.erase(std::unique(failed.begin(), failed.end()), failed.end());
+    return failed;
+}
+
 
 void RealClient::SetDfsReadChunkSize(size_t chunk_size) {
     dfs_read_chunk_size_ = chunk_size;

@@ -8863,6 +8863,13 @@ RealClient::batch_get_into_multi_buffers_internal(
     }
 
     const size_t num_keys = keys.size();
+    const size_t dfs_alignment =
+        GetEnvOr<size_t>("MOONCAKE_DFS_ALIGNMENT", 4096);
+    if (dfs_alignment == 0) {
+        LOG(ERROR) << "Invalid MOONCAKE_DFS_ALIGNMENT: zero";
+        return std::vector<tl::expected<int64_t, ErrorCode>>(
+            keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    }
     std::vector<tl::expected<int64_t, ErrorCode>> results;
     results.reserve(num_keys);
     if (num_keys == 0) {
@@ -8886,6 +8893,8 @@ RealClient::batch_get_into_multi_buffers_internal(
         std::vector<void *> buffers;
         std::vector<size_t> sizes;
         uint64_t total_size;
+        size_t staging_size;
+        size_t staging_offset = 0;
         Replica::Descriptor replica;
         bool is_local_disk;  // true=LOCAL_DISK (offload RPC), false=DISK/DFS
                              // (BatchGet)
@@ -8938,6 +8947,41 @@ RealClient::batch_get_into_multi_buffers_internal(
         }
         const auto replica = *best_replica;
         uint64_t total_size = calculate_total_size(replica);
+        size_t staging_size = static_cast<size_t>(total_size);
+        if (replica.is_dfs_replica()) {
+            const auto &dfs_descriptor = replica.get_dfs_descriptor();
+            if (dfs_descriptor.aligned_size > 0) {
+                if (dfs_descriptor.aligned_size >
+                    std::numeric_limits<size_t>::max()) {
+                    LOG(ERROR) << "DFS aligned size overflow for key: " << key;
+                    results.emplace_back(
+                        tl::unexpected(ErrorCode::INVALID_PARAMS));
+                    continue;
+                }
+                staging_size =
+                    static_cast<size_t>(dfs_descriptor.aligned_size);
+            } else {
+                if (total_size > std::numeric_limits<size_t>::max() -
+                                     (dfs_alignment - 1)) {
+                    LOG(ERROR) << "DFS staging size overflow for key: " << key;
+                    results.emplace_back(
+                        tl::unexpected(ErrorCode::INVALID_PARAMS));
+                    continue;
+                }
+                staging_size = static_cast<size_t>(
+                    ((total_size + dfs_alignment - 1) / dfs_alignment) *
+                    dfs_alignment);
+            }
+            if (staging_size < total_size || staging_size % dfs_alignment != 0) {
+                LOG(ERROR) << "Invalid DFS staging size for key: " << key
+                           << ", object_size=" << total_size
+                           << ", aligned_size=" << staging_size
+                           << ", alignment=" << dfs_alignment;
+                results.emplace_back(
+                    tl::unexpected(ErrorCode::INVALID_PARAMS));
+                continue;
+            }
+        }
         const auto &sizes = all_sizes[i];
         uint64_t dst_total_size = 0;
         for (auto &size : sizes) {
@@ -8984,6 +9028,7 @@ RealClient::batch_get_into_multi_buffers_internal(
                             .buffers = all_buffers[i],
                             .sizes = all_sizes[i],
                             .total_size = total_size,
+                            .staging_size = staging_size,
                             .replica = replica,
                             .is_local_disk = replica.is_local_disk_replica()});
             results.emplace_back(static_cast<int64_t>(total_size));
@@ -9006,6 +9051,80 @@ RealClient::batch_get_into_multi_buffers_internal(
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_ops.empty()) {
         return results;
+    }
+
+    // Plan one aligned pinned arena for all DFS primaries. Individual keys use
+    // aligned sub-ranges of this arena; the owner is kept alive through all
+    // primary and duplicate scatter operations.
+    std::shared_ptr<BufferHandle> dfs_arena;
+    std::unordered_set<std::string> invalid_dfs_keys;
+    size_t dfs_arena_size = 0;
+    for (auto &[key, op] : valid_local_disk_ops) {
+        if (!op.replica.is_dfs_replica()) continue;
+        if (dfs_arena_size > std::numeric_limits<size_t>::max() -
+                                (dfs_alignment - 1)) {
+            results[op.original_index] =
+                tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            invalid_dfs_keys.insert(key);
+            for (const auto &dup : duplicate_disk_ops) {
+                if (dup.key == key) {
+                    results[dup.original_index] =
+                        tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                }
+            }
+            continue;
+        }
+        op.staging_offset =
+            ((dfs_arena_size + dfs_alignment - 1) / dfs_alignment) *
+            dfs_alignment;
+        if (op.staging_offset >
+                std::numeric_limits<size_t>::max() - op.staging_size) {
+            results[op.original_index] =
+                tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+            invalid_dfs_keys.insert(key);
+            for (const auto &dup : duplicate_disk_ops) {
+                if (dup.key == key) {
+                    results[dup.original_index] =
+                        tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                }
+            }
+            continue;
+        }
+        dfs_arena_size = op.staging_offset + op.staging_size;
+    }
+    if (dfs_arena_size != 0) {
+        if (file_storage_ && file_storage_->HasPinnedRestoreArena()) {
+            auto allocation = file_storage_->AllocatePinnedStagingBuffer(
+                dfs_arena_size, dfs_alignment, file_storage_->ReadArenaWait());
+            if (allocation) {
+                dfs_arena = std::make_shared<BufferHandle>(std::move(*allocation));
+            }
+        }
+        if (!dfs_arena) {
+            auto allocation = client_buffer_allocator_->allocate_aligned(
+                dfs_arena_size, dfs_alignment);
+            if (allocation) {
+                dfs_arena = std::make_shared<BufferHandle>(std::move(*allocation));
+            }
+        }
+        if (!dfs_arena || dfs_arena->size() < dfs_arena_size ||
+            reinterpret_cast<uintptr_t>(dfs_arena->ptr()) % dfs_alignment != 0) {
+            for (auto &[key, op] : valid_local_disk_ops) {
+                if (op.replica.is_dfs_replica()) {
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    invalid_dfs_keys.insert(key);
+                    for (const auto &dup : duplicate_disk_ops) {
+                        if (dup.key == key) {
+                            results[dup.original_index] =
+                                tl::make_unexpected(
+                                    ErrorCode::NO_AVAILABLE_HANDLE);
+                        }
+                    }
+                }
+            }
+            dfs_arena.reset();
+        }
     }
 
     // ---- Memory/NOF replica: existing BatchGet path ----
@@ -9159,31 +9278,25 @@ RealClient::batch_get_into_multi_buffers_internal(
 
         // DISK/DFS: one batched BatchGet into temp buffers, then scatter.
         {
-            // Scatter temp buffer -> user multi_buffers (GPU or host).
-            // Returns false and sets results[original_index] on error.
-            auto scatter_to_buffers = [&](const std::string &key, char *src,
-                                          const DiskKeyInfo &op) -> bool {
+            struct ScatterCopy {
+                void *dst;
+                const void *src;
+                size_t size;
+                size_t result_index;
+            };
+            std::vector<ScatterCopy> scatter_copies;
+
+            auto append_scatter_copies = [&](char *src,
+                                             const DiskKeyInfo &op) {
                 size_t offset = 0;
                 for (size_t j = 0; j < op.buffers.size(); ++j) {
                     if (offset >= op.total_size) break;
-                    size_t sz =
-                        std::min(op.sizes[j],
-                                 static_cast<size_t>(op.total_size - offset));
-                    void *dst = op.buffers[j];
-                    const char *replica_type =
-                        op.replica.is_dfs_replica() ? "DFS" : "DISK";
-                    if (auto r = scatter_host_to_maybe_device(
-                            dst, src + offset, sz,
-                            std::string(replica_type) +
-                                " scatter, key: " + key);
-                        !r) {
-                        results[op.original_index] =
-                            tl::make_unexpected(r.error());
-                        return false;
-                    }
-                    offset += sz;
+                    const size_t size = std::min(
+                        op.sizes[j], static_cast<size_t>(op.total_size - offset));
+                    scatter_copies.push_back(ScatterCopy{
+                        op.buffers[j], src + offset, size, op.original_index});
+                    offset += size;
                 }
-                return true;
             };
 
             std::vector<std::string> disk_batch_keys;
@@ -9193,31 +9306,65 @@ RealClient::batch_get_into_multi_buffers_internal(
             std::vector<std::string> disk_key_order;
             std::unordered_map<std::string, std::shared_ptr<BufferHandle>>
                 temp_handles;
+            std::unordered_map<std::string, void *> temp_ptrs;
 
             for (auto &[key, op] : valid_local_disk_ops) {
-                if (op.is_local_disk) continue;
+                if (op.is_local_disk || invalid_dfs_keys.count(key) != 0) continue;
                 const auto &replica = op.replica;
                 const char *replica_type =
                     replica.is_dfs_replica() ? "DFS" : "DISK";
-                auto alloc_result =
-                    client_buffer_allocator_->allocate(op.total_size);
-                if (!alloc_result) {
-                    LOG(ERROR)
-                        << "Failed to allocate temp buffer for " << replica_type
-                        << " read, key: " << key << ", size: " << op.total_size;
+                std::shared_ptr<BufferHandle> handle;
+                void *staging_ptr = nullptr;
+                if (replica.is_dfs_replica() && dfs_arena) {
+                    handle = dfs_arena;
+                    staging_ptr = static_cast<char *>(dfs_arena->ptr()) +
+                                  op.staging_offset;
+                } else if (replica.is_dfs_replica()) {
                     results[op.original_index] =
                         tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                    for (const auto &dup : duplicate_disk_ops) {
+                        if (dup.key == key) {
+                            results[dup.original_index] =
+                                tl::make_unexpected(
+                                    ErrorCode::NO_AVAILABLE_HANDLE);
+                        }
+                    }
+                    continue;
+                } else {
+                    auto alloc_result =
+                        client_buffer_allocator_->allocate(op.staging_size);
+                    if (!alloc_result || alloc_result->size() < op.staging_size) {
+                        LOG(ERROR) << "Failed to allocate temp buffer for "
+                                   << replica_type << " read, key: " << key;
+                        results[op.original_index] = tl::make_unexpected(
+                            ErrorCode::NO_AVAILABLE_HANDLE);
+                        continue;
+                    }
+                    handle = std::make_shared<BufferHandle>(
+                        std::move(*alloc_result));
+                    staging_ptr = handle->ptr();
+                }
+                std::vector<Slice> disk_slices;
+                allocateSlices(disk_slices, replica, staging_ptr);
+                if (replica.is_dfs_replica() &&
+                    (disk_slices.size() != 1 ||
+                     disk_slices.front().size != op.staging_size)) {
+                    LOG(ERROR) << "DFS staging slice mismatch for key: " << key
+                               << ", expected=" << op.staging_size
+                               << ", actual="
+                               << (disk_slices.empty()
+                                       ? 0
+                                       : disk_slices.front().size);
+                    results[op.original_index] =
+                        tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                     continue;
                 }
-                auto handle =
-                    std::make_shared<BufferHandle>(std::move(*alloc_result));
-                std::vector<Slice> disk_slices;
-                allocateSlices(disk_slices, replica, handle->ptr());
                 disk_batch_keys.push_back(key);
                 disk_batch_qrs.push_back(
                     FilterQueryResult(op.query_result, replica));
                 disk_batch_slices[key] = std::move(disk_slices);
                 disk_key_order.push_back(key);
+                temp_ptrs[key] = staging_ptr;
                 temp_handles.emplace(key, std::move(handle));
             }
 
@@ -9230,11 +9377,23 @@ RealClient::batch_get_into_multi_buffers_internal(
                 auto disk_results = client_->BatchGet(
                     disk_batch_keys, disk_batch_qrs, disk_batch_slices,
                     false, &disk_buffer_owners, group_by_target);
+                if (disk_results.size() != disk_key_order.size()) {
+                    LOG(ERROR) << "DISK/DFS BatchGet returned "
+                               << disk_results.size() << " results for "
+                               << disk_key_order.size() << " keys";
+                    for (size_t di = 0; di < disk_key_order.size(); ++di) {
+                        auto &op = valid_local_disk_ops.at(disk_key_order[di]);
+                        results[op.original_index] = tl::make_unexpected(
+                            ErrorCode::TRANSFER_FAIL);
+                    }
+                    disk_results.clear();
+                }
 
-                for (size_t di = 0; di < disk_key_order.size(); ++di) {
+                for (size_t di = 0; di < disk_key_order.size() &&
+                                     di < disk_results.size();
+                     ++di) {
                     const auto &key = disk_key_order[di];
                     auto &op = valid_local_disk_ops.at(key);
-                    auto handle_it = temp_handles.find(key);
                     const char *replica_type =
                         op.replica.is_dfs_replica() ? "DFS" : "DISK";
                     if (!disk_results[di]) {
@@ -9244,48 +9403,59 @@ RealClient::batch_get_into_multi_buffers_internal(
                             << "': " << toString(disk_results[di].error());
                         results[op.original_index] =
                             tl::make_unexpected(disk_results[di].error());
+                        for (const auto &dup : duplicate_disk_ops) {
+                            if (dup.key == key) {
+                                results[dup.original_index] =
+                                    tl::make_unexpected(
+                                        disk_results[di].error());
+                            }
+                        }
                         continue;
                     }
-                    if (!scatter_to_buffers(
-                            key, static_cast<char *>(handle_it->second->ptr()),
-                            op))
-                        continue;
+                    append_scatter_copies(
+                        static_cast<char *>(temp_ptrs.at(key)), op);
+                    for (const auto &dup : duplicate_disk_ops) {
+                        if (dup.key != key) continue;
+                        size_t offset = 0;
+                        for (size_t j = 0; j < dup.buffers.size(); ++j) {
+                            if (offset >= dup.total_size) break;
+                            const size_t size = std::min(
+                                dup.sizes[j],
+                                static_cast<size_t>(dup.total_size - offset));
+                            scatter_copies.push_back(ScatterCopy{
+                                dup.buffers[j],
+                                static_cast<char *>(temp_ptrs.at(key)) + offset,
+                                size, dup.original_index});
+                            offset += size;
+                        }
+                    }
+                }
+
+                std::vector<void *> destinations;
+                std::vector<const void *> sources;
+                std::vector<size_t> sizes;
+                std::vector<size_t> result_indices;
+                destinations.reserve(scatter_copies.size());
+                sources.reserve(scatter_copies.size());
+                sizes.reserve(scatter_copies.size());
+                result_indices.reserve(scatter_copies.size());
+                for (const auto &copy : scatter_copies) {
+                    destinations.push_back(copy.dst);
+                    sources.push_back(copy.src);
+                    sizes.push_back(copy.size);
+                    result_indices.push_back(copy.result_index);
+                }
+                const auto failed_results = scatter_host_to_maybe_device_batch(
+                    destinations, sources, sizes, result_indices);
+                for (const size_t result_index : failed_results) {
+                    results[result_index] =
+                        tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
                 }
             }
 
-            // Fan the primary's verified temp bytes out to duplicate
-            // destination buffer lists (device-aware, same as primaries).
-            std::vector<DuplicateFanOutJob> dup_jobs;
-            for (const auto &dup : duplicate_disk_ops) {
-                const auto &primary_op = valid_local_disk_ops.at(dup.key);
-                if (primary_op.is_local_disk) continue;
-                dup_jobs.push_back(DuplicateFanOutJob{
-                    .dup_result_index = dup.original_index,
-                    .primary_result_index = primary_op.original_index,
-                    .key = dup.key,
-                    .dup_bytes = dup.total_size,
-                    .primary_bytes = primary_op.total_size,
-                    .copy = [&temp_handles,
-                             dst = SlicesFromBuffers(dup.buffers, dup.sizes),
-                             size = dup.total_size, key = dup.key,
-                             is_dfs = primary_op.replica.is_dfs_replica()]()
-                        -> tl::expected<void, ErrorCode> {
-                        auto handle_it = temp_handles.find(key);
-                        if (handle_it == temp_handles.end()) {
-                            return tl::make_unexpected(
-                                ErrorCode::NO_AVAILABLE_HANDLE);
-                        }
-                        return CopySlicesMaybeDevice(
-                            dst,
-                            {Slice{handle_it->second->ptr(),
-                                   static_cast<size_t>(size)}},
-                            size,
-                            std::string(is_dfs ? "DFS" : "DISK") +
-                                " duplicate read, key: " + key);
-                    }});
-            }
-            FanOutDuplicates(dup_jobs, results);
-            // temp_handles: BufferHandle RAII releases allocator memory
+            // LOCAL_DISK duplicates were handled by their dedicated offload
+            // path above. DISK/DFS duplicates were added to the scatter plan.
+            // temp_handles and dfs_arena stay alive until this scope ends.
         }
     }
 

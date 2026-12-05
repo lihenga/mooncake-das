@@ -184,6 +184,12 @@ class RealClient : public PyClient {
     std::optional<WritableBufferRegion> resolve_writable_buffer_region(
         void *buffer) const;
 
+    std::vector<size_t> scatter_host_to_maybe_device_batch(
+        const std::vector<void *> &destinations,
+        const std::vector<const void *> &sources,
+        const std::vector<size_t> &sizes,
+        const std::vector<size_t> &result_indices);
+
     /**
      * @brief Get object data directly into a pre-allocated buffer
      * @param key Key of the object to get

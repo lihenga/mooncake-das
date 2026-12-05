@@ -12,6 +12,7 @@
 #include <unistd.h>    // For ftruncate, close, shm_unlink
 
 #include "common/client_buffer_allocation.h"
+#include "environ.h"
 
 #if defined(USE_SUNRISE)
 #include "sunrise_allocator.h"
@@ -549,8 +550,16 @@ int allocateSlices(std::vector<Slice>& slices,
         // of the DFS block alignment, letting O_DIRECT go through the zero-bounce
         // preadv path. The trailing padding is read but not scattered.
         const auto& desc = replica.get_dfs_descriptor();
+        const uint64_t alignment =
+            Environ::Read("MOONCAKE_DFS_ALIGNMENT").value_or(4096);
         const uint64_t slice_size =
-            desc.aligned_size > 0 ? desc.aligned_size : desc.object_size;
+            desc.aligned_size > 0
+                ? desc.aligned_size
+                : desc.object_size > std::numeric_limits<uint64_t>::max() -
+                                      (alignment - 1)
+                      ? 0
+                      : ((desc.object_size + alignment - 1) / alignment) *
+                            alignment;
         slices.emplace_back(Slice{buffer_ptr, slice_size});
     } else if (replica.is_nof_replica()) {
         auto& handle = replica.get_nof_descriptor().buffer_descriptor;
