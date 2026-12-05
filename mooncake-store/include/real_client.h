@@ -50,6 +50,9 @@ struct SessionRangeReadRequest {
     std::vector<size_t> src_offsets;
     std::chrono::steady_clock::time_point lease_deadline;
     size_t transferred_bytes{0};
+    // Pin a validated cache hit before chunk planning and retain it through
+    // H2D.
+    std::shared_ptr<BufferHandle> prefetched_buffer{};
 };
 
 using NonMemReadEntry = SessionRangeReadRequest;
