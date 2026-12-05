@@ -7541,6 +7541,50 @@ bool RealClient::all_get_sessions_memory(
     return true;
 }
 
+bool RealClient::all_get_sessions_layerwise_ready(
+    const std::vector<std::string> &keys) const {
+    if (keys.empty()) return false;
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto now = std::chrono::steady_clock::now();
+    for (const auto &key : keys) {
+        const auto session = get_sessions_.find(key);
+        if (session == get_sessions_.end() ||
+            session->second.IsLeaseExpired(now) ||
+            session->second.replicas.empty()) {
+            return false;
+        }
+        const auto &replicas = session->second.replicas;
+        if (std::all_of(replicas.begin(), replicas.end(),
+                        [](const auto &replica) {
+                            return replica.status == ReplicaStatus::COMPLETE &&
+                                   replica.is_memory_replica();
+                        })) {
+            continue;
+        }
+        if (replicas.size() != 1 ||
+            replicas.front().status != ReplicaStatus::COMPLETE ||
+            !replicas.front().is_dfs_replica() ||
+            !dfs_prefetch_arena_available()) {
+            return false;
+        }
+        const auto cached = get_session_prefetch_cache_.find(key);
+        if (cached == get_session_prefetch_cache_.end()) return false;
+        const auto &descriptor = replicas.front().get_dfs_descriptor();
+        const uint64_t source_size = descriptor.aligned_size > 0
+                                         ? descriptor.aligned_size
+                                         : descriptor.object_size;
+        const auto &buffer = cached->second;
+        if (!buffer.buffer_handle || !buffer.buffer_handle->ptr() ||
+            buffer.total_size != descriptor.object_size ||
+            source_size < descriptor.object_size ||
+            source_size > std::numeric_limits<size_t>::max() ||
+            source_size > buffer.buffer_handle->size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 namespace {
 
 bool SessionBackendResultCountMatches(const char *operation, size_t expected,

@@ -3569,6 +3569,17 @@ PYBIND11_MODULE(_store, m) {
             "Inspect selected active session replicas locally; false for missing, "
             "expired, unknown or non-MEMORY sessions. No Master RPC or cache change.")
         .def(
+            "all_get_sessions_layerwise_ready",
+            [](MooncakeStorePyWrapper &self,
+               const std::vector<std::string> &keys) {
+                if (!self.is_client_initialized()) return false;
+                py::gil_scoped_release release;
+                return self.store_->all_get_sessions_layerwise_ready(keys);
+            },
+            py::arg("keys"),
+            "Inspect active sessions for MEMORY or complete DFS prefetch buffers. "
+            "Advisory only; no Master RPC, session refresh or cache change.")
+        .def(
             "batch_get_session_refresh",
             [](MooncakeStorePyWrapper &self,
                const std::vector<std::string> &keys) {

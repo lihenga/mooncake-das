@@ -490,6 +490,13 @@ class PyClient {
         return false;
     }
 
+    // Advisory snapshot: MEMORY or complete session-local DFS prefetch bytes.
+    // Range reads remain authoritative for leases, buffers and completion.
+    virtual bool all_get_sessions_layerwise_ready(
+        const std::vector<std::string> &keys) const {
+        return all_get_sessions_memory(keys);
+    }
+
     // Read DFS session objects into Mooncake's dedicated prefetch arena
     // without copying them to caller buffers. Non-DFS keys succeed without
     // preloading; a later batch_get_into_multi_buffer_ranges() call remains

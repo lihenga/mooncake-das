@@ -821,6 +821,96 @@ class RealClientLeasePrefetchTest : public RealClientDfsPrefetchTest {
     const device::AcceleratorDevice* previous_device_ = nullptr;
 };
 
+TEST_F(RealClientLeasePrefetchTest, LayerwiseReadinessTracksCompletePrefetch) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar bucket_mode("MOONCAKE_DFS_ALLOCATOR_TYPE", "bucket");
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "65536");
+    const std::vector<std::string> keys{"layerwise_dfs_a", "layerwise_dfs_b"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17839", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready({}));
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    ASSERT_EQ(py_client_->batch_get_session_start(keys),
+              std::vector<int>(2, 0));
+    for (const auto& key : keys) {
+        SetSessionDeadline(key, std::chrono::steady_clock::time_point::max());
+    }
+    ASSERT_EQ(py_client_->batch_get_session_prefetch({keys[0]}),
+              std::vector<int>{0});
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready({keys[0]}));
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    ASSERT_EQ(py_client_->batch_get_session_prefetch({keys[1]}),
+              std::vector<int>{0});
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready(keys));
+    EXPECT_FALSE(py_client_->all_get_sessions_memory(keys));
+
+    const std::string memory_key = "layerwise_memory";
+    ReplicateConfig config;
+    config.replica_num = 1;
+    config.dfs_replica_num = 0;
+    ASSERT_EQ(py_client_->put(memory_key, sources_[0], config), 0);
+    ASSERT_EQ(py_client_->batch_get_session_start({memory_key}),
+              std::vector<int>{0});
+    SetSessionDeadline(memory_key,
+                       std::chrono::steady_clock::time_point::max());
+    EXPECT_TRUE(py_client_->all_get_sessions_memory({memory_key}));
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready({memory_key}));
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready(
+        {memory_key, keys[0], keys[1], keys[0]}));
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(
+        {memory_key, keys[0], "missing"}));
+
+    size_t disk_reads = 0;
+    ASSERT_NO_FATAL_FAILURE(InstallBucketReadHook([&] { ++disk_reads; }));
+    // Consecutive layer ranges must reuse the same full-object cache.
+    ExpectRead(keys[0], 0, 0, /*cache_only=*/true);
+    ExpectRead(keys[0], 0, 1024, /*cache_only=*/true);
+    EXPECT_EQ(disk_reads, 0u);
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready(keys));
+    EXPECT_EQ(py_client_->batch_get_session_end({memory_key, keys[0], keys[1]}),
+              0);
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    ExpectArenaReleased();
+}
+
+TEST_F(RealClientLeasePrefetchTest,
+       LayerwiseReadinessRejectsInvalidCacheOrLease) {
+    DfsPrefetchTestEnv dfs_env;
+    ScopedEnvVar prefetch_arena("MC_STORE_DFS_UNIFIED_BUFFER_SIZE_BYTES",
+                                "65536");
+    const std::vector<std::string> keys{"layerwise_invalid"};
+    ASSERT_NO_FATAL_FAILURE(StartDfsClientWithObjects("localhost:17840", keys));
+    ASSERT_NO_FATAL_FAILURE(RequirePrefetchArena());
+    if (IsSkipped()) return;
+    ASSERT_EQ(py_client_->batch_get_session_start(keys), std::vector<int>{0});
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::time_point::max());
+    ASSERT_EQ(py_client_->batch_get_session_prefetch(keys),
+              std::vector<int>{0});
+    auto& cached = py_client_->get_session_prefetch_cache_.at(keys[0]);
+    auto handle = cached.buffer_handle;
+    --cached.total_size;
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    ++cached.total_size;
+    cached.buffer_handle.reset();
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    cached.buffer_handle = py_client_->AllocatePrefetchArenaRegion(1024, 4096);
+    ASSERT_TRUE(cached.buffer_handle);
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    cached.buffer_handle = handle;
+    EXPECT_TRUE(py_client_->all_get_sessions_layerwise_ready(keys));
+    SetSessionDeadline(keys[0], std::chrono::steady_clock::now());
+    EXPECT_FALSE(py_client_->all_get_sessions_layerwise_ready(keys));
+    // Inspection is advisory and must not retire an expired session or its
+    // bytes.
+    EXPECT_EQ(py_client_->get_sessions_.count(keys[0]), 1u);
+    EXPECT_EQ(cached.buffer_handle, handle);
+    EXPECT_EQ(py_client_->batch_get_session_end(keys), 0);
+    handle.reset();
+    ExpectArenaReleased();
+}
+
 TEST_F(RealClientLeasePrefetchTest,
        BucketPrefetchKeepsCacheAcrossLeaseDeadline) {
     DfsPrefetchTestEnv dfs_env;

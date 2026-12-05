@@ -339,6 +339,9 @@ class RealClient : public PyClient {
     bool all_get_sessions_memory(
         const std::vector<std::string> &keys) const override;
 
+    bool all_get_sessions_layerwise_ready(
+        const std::vector<std::string> &keys) const override;
+
     // Synchronously populate the prefetch buffer for DFS-backed active get
     // sessions. A successful DFS status means the complete buffered bytes
     // still belong to a live session with a compatible selected replica when
