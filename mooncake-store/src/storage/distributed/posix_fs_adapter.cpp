@@ -73,7 +73,8 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteFile(
     const std::string& path, std::span<const char> data) {
     int fd =
         ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+    if (fd < 0) return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_OPEN_FAIL);
 
     size_t total_written = 0;
     while (total_written < data.size()) {
@@ -83,14 +84,16 @@ tl::expected<size_t, ErrorCode> PosixFsAdapter::WriteFile(
             int saved_errno = errno;
             ::close(fd);
             errno = saved_errno;
-            return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+            return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_WRITE_FAIL);
         }
         if (ret == 0) break;
         total_written += static_cast<size_t>(ret);
     }
 
     if (::close(fd) != 0) {
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_WRITE_FAIL);
     }
     if (total_written != data.size()) {
         return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -191,7 +194,8 @@ tl::expected<void, ErrorCode> PosixFsAdapter::DeleteFile(
     if (::unlink(path.c_str()) != 0) {
         if (errno == ENOENT)
             return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_WRITE_FAIL);
     }
     return {};
 }
@@ -232,7 +236,8 @@ tl::expected<std::vector<std::string>, ErrorCode> PosixFsAdapter::ListFiles(
 
 tl::expected<int, ErrorCode> PosixFsAdapter::OpenFile(const std::string& path) {
     int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+    if (fd < 0) return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_OPEN_FAIL);
     return fd;
 }
 
@@ -257,7 +262,8 @@ tl::expected<int, ErrorCode> PosixFsAdapter::OpenExistingFile(
     do {
         fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return tl::make_unexpected(ReadOpenError());
+    if (fd < 0) return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ReadOpenError());
     return fd;
 }
 

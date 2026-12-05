@@ -317,6 +317,11 @@ DistributedStorageBackend::ResolveTarget(
         handle = separate_read
                      ? GetOrOpenBucketForRead(descriptor.shard_idx, epoch)
                      : GetOrOpenBucket(descriptor.shard_idx, epoch);
+        if (!handle && for_read &&
+            handle.error() == ErrorCode::DFS_READ_ONLY) {
+            // Buffered reads must also work when O_RDWR is rejected by EROFS.
+            handle = GetOrOpenBucketForRead(descriptor.shard_idx, epoch);
+        }
     }
     if (!handle) return tl::make_unexpected(handle.error());
     auto& shared = handle.value();

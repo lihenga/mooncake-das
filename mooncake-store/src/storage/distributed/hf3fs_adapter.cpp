@@ -45,7 +45,8 @@ tl::expected<void, ErrorCode> Hf3fsAdapter::Shutdown() {
 tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteFile(
     const std::string& path, std::span<const char> data) {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
+    if (fd < 0) return tl::make_unexpected(
+        errno == EROFS ? ErrorCode::DFS_READ_ONLY : ErrorCode::FILE_OPEN_FAIL);
 
     if (hf3fs_reg_fd(fd, 0) > 0) {
         close(fd);
@@ -67,6 +68,7 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteFile(
     size_t length = data.size();
     size_t total_written = 0;
     off_t offset = 0;
+    bool read_only = false;
 
     while (total_written < length) {
         size_t chunk =
@@ -75,14 +77,23 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteFile(
 
         int ret = hf3fs_prep_io(&ior_write, &threefs_iov, false,
                                 threefs_iov.base, fd, offset, chunk, nullptr);
-        if (ret < 0) break;
+        if (ret < 0) {
+            read_only = ret == -EROFS;
+            break;
+        }
 
         ret = hf3fs_submit_ios(&ior_write);
-        if (ret < 0) break;
+        if (ret < 0) {
+            read_only = ret == -EROFS;
+            break;
+        }
 
         struct hf3fs_cqe cqe;
         ret = hf3fs_wait_for_ios(&ior_write, &cqe, 1, 1, nullptr);
-        if (ret < 0 || cqe.result < 0) break;
+        if (ret < 0 || cqe.result < 0) {
+            read_only = ret == -EROFS || (ret >= 0 && cqe.result == -EROFS);
+            break;
+        }
 
         size_t bytes_written = cqe.result;
         total_written += bytes_written;
@@ -98,7 +109,8 @@ tl::expected<size_t, ErrorCode> Hf3fsAdapter::WriteFile(
         if (unlink_ret != 0) {
             LOG(WARNING) << "Failed to clean up partial write: " << path;
         }
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        return tl::make_unexpected(read_only ? ErrorCode::DFS_READ_ONLY
+                                             : ErrorCode::FILE_WRITE_FAIL);
     }
     return total_written;
 }
@@ -390,7 +402,8 @@ tl::expected<void, ErrorCode> Hf3fsAdapter::DeleteFile(
         if (errno == ENOENT) {
             return tl::make_unexpected(ErrorCode::FILE_NOT_FOUND);
         }
-        return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
+        return tl::make_unexpected(errno == EROFS ? ErrorCode::DFS_READ_ONLY
+                                                 : ErrorCode::FILE_WRITE_FAIL);
     }
     return {};
 }
@@ -492,6 +505,7 @@ tl::expected<int, ErrorCode> Hf3fsAdapter::OpenExistingFile(
         fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
+        if (errno == EROFS) return tl::make_unexpected(ErrorCode::DFS_READ_ONLY);
         return tl::make_unexpected(errno == ENOENT ? ErrorCode::FILE_NOT_FOUND
                                                    : ErrorCode::FILE_OPEN_FAIL);
     }

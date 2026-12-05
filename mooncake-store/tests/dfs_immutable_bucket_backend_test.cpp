@@ -1547,6 +1547,61 @@ TEST_F(DfsBucketBackendTest, DirectOpenUnsupportedUsesBufferedReadFallback) {
     EXPECT_EQ(fallback_adapter->DirectReadCalls(), 0);
 }
 
+TEST_F(DfsBucketBackendTest, ReadOnlyBufferedFallbackCanReadExistingObject) {
+    class ReadOnlyAdapter : public FaultyPosixFsAdapter {
+       public:
+        std::atomic<int> read_write_open_calls{0};
+        std::atomic<int> read_only_open_calls{0};
+        std::atomic<int> read_only_open_successes{0};
+
+        tl::expected<int, ErrorCode> OpenFileReadWriteExisting(
+            const std::string&) override {
+            ++read_write_open_calls;
+            return tl::make_unexpected(ErrorCode::DFS_READ_ONLY);
+        }
+
+        tl::expected<int, ErrorCode> OpenFileReadOnly(
+            const std::string& path) override {
+            ++read_only_open_calls;
+            auto result = PosixFsAdapter::OpenFileReadOnly(path);
+            if (result) ++read_only_open_successes;
+            return result;
+        }
+    };
+    const std::string key = "readonly_buffered";
+    const std::string value(4096, 'R');
+    auto desc = WriteObject(key, value);
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp_->path();
+    auto adapter = std::make_unique<ReadOnlyAdapter>();
+    adapter->DisableDirectOpen();
+    auto* read_only_adapter = adapter.get();
+    auto config = config_;
+    // Exercise the O_RDWR failure fallback, rather than the dedicated read
+    // handle used when the POSIX write context is enabled.
+    config.posix_write_context_enabled = false;
+    backend_ = MakeTestBackend(file_config, config, std::move(adapter));
+    ASSERT_TRUE(backend_->Init());
+    std::string out(value.size(), '\0');
+    auto results = backend_->BatchRead({{key, desc, {{out.data(), out.size()}}}});
+    ASSERT_EQ(results.size(), 1u);
+    ASSERT_TRUE(results[0]);
+    EXPECT_EQ(out, value);
+    EXPECT_EQ(read_only_adapter->read_write_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->read_only_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->read_only_open_successes.load(), 1);
+
+    // A cached read-only handle must never be reused by the write path.
+    auto writes = backend_->BatchWrite({{key, desc, {{out.data(), out.size()}}}});
+    ASSERT_EQ(writes.size(), 1u);
+    ASSERT_FALSE(writes[0]);
+    EXPECT_EQ(writes[0].error(), ErrorCode::DFS_READ_ONLY);
+    EXPECT_EQ(read_only_adapter->read_write_open_calls.load(), 2);
+    EXPECT_EQ(read_only_adapter->read_only_open_calls.load(), 1);
+    EXPECT_EQ(read_only_adapter->WriteCalls(), 0);
+}
+
 TEST_F(DfsBucketBackendTest, UninitializedBackendFailsEveryRequest) {
     FileStorageConfig file_config;
     file_config.storage_backend_type = StorageBackendType::kDistributed;

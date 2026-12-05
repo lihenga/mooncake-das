@@ -95,6 +95,7 @@ const std::string& toString(ErrorCode errorCode) noexcept {
         {ErrorCode::DFS_BATCH_GET_TIMEOUT, "DFS_BATCH_GET_TIMEOUT"},
         {ErrorCode::DFS_BATCH_GET_ADMISSION_TIMEOUT,
          "DFS_BATCH_GET_ADMISSION_TIMEOUT"},
+        {ErrorCode::DFS_READ_ONLY, "DFS_READ_ONLY"},
         {ErrorCode::TENANT_QUOTA_EXCEEDED, "TENANT_QUOTA_EXCEEDED"},
         {ErrorCode::TENANT_NOT_REGISTERED, "TENANT_NOT_REGISTERED"},
         {ErrorCode::TENANT_NOT_EMPTY, "TENANT_NOT_EMPTY"}};

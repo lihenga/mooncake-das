@@ -1737,6 +1737,35 @@ TEST(DfsRootMarkerTest, ShardAllocatorDoesNotOverwriteInvalidMarker) {
     EXPECT_EQ(contents, "unexpected-format\n");
 }
 
+// Inject at the adapter boundary to cover probe error propagation after cleanup.
+TEST_F(DfsBackendTest, ReadOnlyWriteProbeDoesNotBreakReadProbe) {
+    class ReadOnlyAdapter : public PosixFsAdapter {
+       public:
+        tl::expected<size_t, ErrorCode> WriteFile(
+            const std::string&, std::span<const char>) override {
+            return tl::make_unexpected(ErrorCode::DFS_READ_ONLY);
+        }
+    };
+    FileStorageConfig file_config;
+    file_config.storage_backend_type = StorageBackendType::kDistributed;
+    file_config.storage_filepath = tmp_->path();
+    DistributedStorageConfig config;
+    config.fsdir = tmp_->path();
+    config.fs_adapter_type = "posix";
+    config.shard_count = 4;
+    config.shard_capacity = 64 * 1024 * 1024;
+    config.alignment = 4096;
+    DistributedStorageBackend backend(file_config, config,
+                                      std::make_unique<ReadOnlyAdapter>(),
+                                      kTestDfsRootIdentity);
+    ASSERT_TRUE(backend.Init());
+    const auto write = backend.ProbeWrite();
+    ASSERT_FALSE(write);
+    EXPECT_EQ(write.error(), ErrorCode::DFS_READ_ONLY);
+    ASSERT_TRUE(WriteTestDfsReadProbes(tmp_->path()));
+    EXPECT_TRUE(backend.ProbeRead());
+}
+
 TEST_F(DfsBackendTest, HealthWriteProbeCreatesAndRecreatesItsDirectory) {
     const std::string directory = tmp_->file(kDfsWriteProbeDirectoryName);
     ASSERT_TRUE(std::filesystem::remove(directory));
