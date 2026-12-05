@@ -127,6 +127,25 @@ int main() {
         std::cout
             << "PASS: bounded pool, DMA fallback and reuse after saturation\n";
 
+        // The idle pool is full of blocks smaller than this next submission.
+        // Splitting the descriptors must preserve scatter instead of issuing
+        // 65,536 individual DMA copies whenever the batch size grows.
+        const auto dma_fallbacks = state->descriptor_dma_fallbacks;
+        const auto fragmented_start = Clock::now();
+        submit(65536, 16, 0);
+        sync();
+        std::cout << "fragmented_batch_us="
+                  << ElapsedUs(fragmented_start, Clock::now())
+                  << " dma_fallbacks_delta="
+                  << state->descriptor_dma_fallbacks - dma_fallbacks << '\n';
+        verify(65536 * 16);
+        Check(state->descriptor_dma_fallbacks == dma_fallbacks,
+              "fragmented idle pool forced per-range DMA for a fitting batch");
+        Check(state->descriptor_allocations == allocations,
+              "fragmented idle blocks were not reused");
+        std::cout
+            << "PASS: larger batches scatter across fragmented idle blocks\n";
+
         DestroyEntry(nullptr, handle);
         Check(host_frees == allocations,
               "handle destruction did not free all descriptor allocations");

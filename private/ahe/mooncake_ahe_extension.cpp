@@ -131,8 +131,13 @@ bool TraceEnabled() {
 std::list<DescriptorBuffer>::iterator AcquireDescriptor(DeviceHandle& handle,
                                                         size_t bytes) {
     auto best = handle.idle_descriptors.end();
+    auto largest = best;
     for (auto it = handle.idle_descriptors.begin();
          it != handle.idle_descriptors.end(); ++it) {
+        if (it->device && (largest == handle.idle_descriptors.end() ||
+                           it->capacity > largest->capacity)) {
+            largest = it;
+        }
         if (it->device && it->capacity >= bytes &&
             (best == handle.idle_descriptors.end() ||
              it->capacity < best->capacity)) {
@@ -144,6 +149,12 @@ std::list<DescriptorBuffer>::iterator AcquireDescriptor(DeviceHandle& handle,
         return best;
     }
     if (bytes > kMaxDescriptorPoolBytes - handle.descriptor_bytes) {
+        // A larger batch can span idle blocks instead of permanently falling
+        // back to per-range DMA after smaller batches filled the pool.
+        if (largest != handle.idle_descriptors.end()) {
+            ++handle.descriptor_reuses;
+            return largest;
+        }
         ++handle.descriptor_dma_fallbacks;
         return best;
     }
@@ -481,6 +492,7 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
         return MOONCAKE_EXT_STATUS_IO_ERROR;
     }
 
+    size_t submitted_ranges = 0;
     if (all_mapped && range_count >= kKernelMinRanges &&
         range_count <= UINT32_MAX &&
         range_count <=
@@ -489,32 +501,36 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
         bool grouped_kernel = false;
         if (LoadKernel(handle->ordinal, grouped_shape, &function,
                        &grouped_kernel)) {
-            const size_t descriptor_bytes = range_count * sizeof(DeviceRange);
-            auto descriptor = AcquireDescriptor(*handle, descriptor_bytes);
-            if (descriptor != handle->idle_descriptors.end()) {
+            while (submitted_ranges < range_count) {
+                const size_t remaining = range_count - submitted_ranges;
+                auto descriptor =
+                    AcquireDescriptor(*handle, remaining * sizeof(DeviceRange));
+                if (descriptor == handle->idle_descriptors.end()) break;
+                const size_t batch_count = std::min(
+                    remaining, descriptor->capacity / sizeof(DeviceRange));
                 auto* descriptors = static_cast<DeviceRange*>(descriptor->host);
-                for (size_t i = 0; i < range_count; ++i) {
+                for (size_t i = 0; i < batch_count; ++i) {
+                    const auto& range = ranges[submitted_ranges + i];
                     descriptors[i] = DeviceRange{
-                        ranges[i].dst,
-                        reinterpret_cast<uint64_t>(ranges[i].src_device),
-                        ranges[i].size};
+                        range.dst, reinterpret_cast<uint64_t>(range.src_device),
+                        range.size};
                 }
-                uint64_t count = range_count;
+                uint64_t count = batch_count;
                 void* device_descriptors = descriptor->device;
                 void* args[] = {&device_descriptors, &count};
-                size_t blocks = range_count;
+                size_t blocks = batch_count;
                 if (grouped_kernel) {
                     constexpr size_t kGroupsPerBlock = kKernelThreads / 64;
                     constexpr size_t kTargetBlocks = 32;
                     constexpr size_t kWorkers = kGroupsPerBlock * kTargetBlocks;
                     blocks = std::min<size_t>(
-                        1 + (range_count - 1) / kGroupsPerBlock, kTargetBlocks);
-                    const size_t tail = range_count % kWorkers;
-                    if (range_count > kWorkers && tail &&
+                        1 + (batch_count - 1) / kGroupsPerBlock, kTargetBlocks);
+                    const size_t tail = batch_count % kWorkers;
+                    if (batch_count > kWorkers && tail &&
                         tail <= kTargetBlocks) {
-                        const size_t rounds = range_count / kWorkers;
+                        const size_t rounds = batch_count / kWorkers;
                         blocks =
-                            1 + (range_count - 1) / (kGroupsPerBlock * rounds);
+                            1 + (batch_count - 1) / (kGroupsPerBlock * rounds);
                     }
                 }
                 handle->pending_descriptors.splice(
@@ -524,16 +540,18 @@ int SubmitImpl(void*, void* opaque, const mooncake_ahe_copy_range* ranges,
                     function, static_cast<unsigned int>(blocks), 1, 1,
                     kKernelThreads, 1, 1, 0, slot.stream, args, nullptr);
                 if (launch == hipSuccess) {
-                    return MOONCAKE_EXT_STATUS_OK;
+                    submitted_ranges += batch_count;
+                    continue;
                 }
                 // Keep ownership until sync, including an uncertain launch.
                 (void)hipGetLastError();
+                break;
             }
         }
     }
 
     bool ok = true;
-    for (size_t i = 0; i < range_count; ++i) {
+    for (size_t i = submitted_ranges; i < range_count; ++i) {
         if (hipMemcpyAsync(reinterpret_cast<void*>(ranges[i].dst),
                            ranges[i].src, ranges[i].size, hipMemcpyHostToDevice,
                            slot.stream) != hipSuccess) {

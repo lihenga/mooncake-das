@@ -328,6 +328,8 @@ bash private/package_private_ext.sh
 
 每个设备 handle 的 descriptor 池最多 64MiB，包含 pending 和 idle；
 成功同步后只归还池，不调用会隐式设备同步的 `hipHostFree`。
+旧空闲块不足以单块容纳新批次时，拆成多个 scatter 提交，避免池碎片导致
+长期退化成逐 range DMA。
 容量不足时保留原有 DMA 回退，handle 销毁时统一释放。
 
 设置 `MC_STORE_DFS_READ_TRACE=1` 后，`ahe_sync:` 日志拆分 capture、worker
